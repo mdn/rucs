@@ -304,23 +304,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rucs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bytes",
- "clap",
- "fastrand",
- "flate2",
- "mime_guess",
- "reqwest",
- "tempfile",
- "tokio",
- "walkdir",
-]
-
-[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1025,6 +1008,23 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rucs"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "fastrand",
+ "flate2",
+ "mime_guess",
+ "reqwest",
+ "tempfile",
+ "tokio",
+ "walkdir",
 ]
 
 [[package]]
