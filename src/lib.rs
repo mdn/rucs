@@ -114,8 +114,6 @@ pub async fn run(config: Config) -> Result<Summary> {
         async move { stats::report(stats, limiter, interval, csv, stopped).await }
     });
 
-    // Keeps the number of buffered payloads bounded while the limit is low.
-    let max_tasks = config.concurrency.max.max(1) * 2;
     let shared = Arc::new(Shared {
         config,
         base_url,
@@ -130,7 +128,8 @@ pub async fn run(config: Config) -> Result<Summary> {
     let mut failures = Vec::new();
     let mut tasks = JoinSet::new();
     for (path, key) in files {
-        while tasks.len() >= max_tasks {
+        // Payloads are buffered before a permit is acquired, so bound them by the current limit.
+        while tasks.len() >= shared.limiter.limit() * 2 {
             collect(&mut tasks, &mut failures).await;
         }
         if shared.abort.load(Ordering::Relaxed) {
