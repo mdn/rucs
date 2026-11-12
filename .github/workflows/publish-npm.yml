@@ -21,6 +21,7 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    environment: npm
     env:
       DRY_RUN: ${{ !inputs.publish }}
     steps:
