@@ -56,3 +56,17 @@ jobs:
             -F 'inputs[publish]=true' \
             --jq '.html_url')"
           echo "npm publishing run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dispatch crates.io publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          RUN_URL="$(gh api --method POST \
+            "repos/{owner}/{repo}/actions/workflows/publish-crate.yml/dispatches" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            -f ref="$RELEASE_TAG" \
+            -F 'inputs[publish]=true' \
+            --jq '.html_url')"
+          echo "crates.io publishing run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"
