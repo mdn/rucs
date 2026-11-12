@@ -21,4 +21,4 @@ npm pack
 
 ## Releasing
 
-Merging the release-please PR creates a GitHub release. That builds the binaries for all platforms and dispatches `publish-npm.yml` on the release tag, which publishes the platform packages, then `@mdn/rucs`, with provenance. Publishing to crates.io is a separate `cargo publish`.
+Merging the release-please PR creates a GitHub release. That builds the binaries for all platforms and dispatches `publish-npm.yml` on the release tag, which publishes the platform packages, then `@mdn/rucs`, with provenance. It also dispatches `publish-crate.yml` on the release tag, which publishes to crates.io via trusted publishing.
