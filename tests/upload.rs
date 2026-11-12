@@ -9,6 +9,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::put;
 use flate2::read::GzDecoder;
 use rucs::limiter::Bounds;
@@ -33,6 +34,8 @@ struct Bucket {
     capacity: Option<usize>,
     throttled: Mutex<HashMap<String, usize>>,
     reject_all_with: Option<StatusCode>,
+    /// Answers each object's first request with `429` and `Retry-After: 0`.
+    retry_after_zero_once: bool,
 }
 
 async fn put_object(
@@ -40,9 +43,17 @@ async fn put_object(
     UrlPath((_bucket, key)): UrlPath<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
-) -> StatusCode {
+) -> Response {
     if let Some(status) = bucket.reject_all_with {
-        return status;
+        return status.into_response();
+    }
+    if bucket.retry_after_zero_once {
+        let mut throttled = bucket.throttled.lock().unwrap();
+        let count = throttled.entry(key.clone()).or_default();
+        if *count == 0 {
+            *count += 1;
+            return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")]).into_response();
+        }
     }
     let in_flight = bucket.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
     bucket.peak_in_flight.fetch_max(in_flight, Ordering::SeqCst);
@@ -53,7 +64,7 @@ async fn put_object(
         let count = throttled.entry(key.clone()).or_default();
         if *count < MAX_THROTTLES_PER_OBJECT {
             *count += 1;
-            return StatusCode::TOO_MANY_REQUESTS;
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
     }
     let header = |name: &str| {
@@ -70,7 +81,7 @@ async fn put_object(
             cache_control: header("cache-control"),
         },
     );
-    StatusCode::OK
+    StatusCode::OK.into_response()
 }
 
 async fn serve(bucket: Arc<Bucket>) -> String {
@@ -275,4 +286,21 @@ async fn fails_before_uploading_when_stats_file_cannot_be_created() {
 
     assert!(error.contains("cannot create stats file"), "{error}");
     assert!(bucket.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retries_after_zero_retry_after() {
+    let source = tempfile::tempdir().unwrap();
+    write_files(source.path(), 20);
+
+    let bucket = Arc::new(Bucket {
+        retry_after_zero_once: true,
+        ..Default::default()
+    });
+    let summary = run(config(source.path(), serve(Arc::clone(&bucket)).await))
+        .await
+        .unwrap();
+
+    assert_eq!(summary.files, 20);
+    assert_eq!(summary.retry_causes.get("429"), Some(&20));
 }

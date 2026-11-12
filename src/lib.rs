@@ -322,7 +322,9 @@ async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
                 }
                 last_reason = reason;
                 if attempt + 1 < config.max_attempts {
-                    tokio::time::sleep(after.unwrap_or_else(|| backoff(config, attempt))).await;
+                    let delay = backoff(config, attempt);
+                    // A `Retry-After: 0` must not defeat the backoff.
+                    tokio::time::sleep(after.map_or(delay, |after| after.max(delay))).await;
                 }
             }
         }
