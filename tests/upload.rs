@@ -241,6 +241,28 @@ async fn fails_when_source_is_a_file() {
     assert!(bucket.objects.lock().unwrap().is_empty());
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_symlinked_files() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    std::fs::write(target.path().join("real.txt"), "linked").unwrap();
+    std::os::unix::fs::symlink(
+        target.path().join("real.txt"),
+        source.path().join("link.txt"),
+    )
+    .unwrap();
+
+    let bucket = Arc::new(Bucket::default());
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.gzip_level = 0;
+    let summary = run(config).await.unwrap();
+
+    assert_eq!(summary.files, 1);
+    let objects = bucket.objects.lock().unwrap();
+    assert_eq!(&objects["deployments/1/link.txt"].body[..], b"linked");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fails_before_uploading_when_stats_file_cannot_be_created() {
     let source = tempfile::tempdir().unwrap();

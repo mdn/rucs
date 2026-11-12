@@ -203,7 +203,7 @@ fn collect_files(source: &Path) -> Result<Vec<(PathBuf, String)>> {
         bail!("{} is not a directory", source.display());
     }
     let mut files = Vec::new();
-    for entry in WalkDir::new(source) {
+    for entry in WalkDir::new(source).follow_links(true) {
         let entry = entry?;
         if !entry.file_type().is_file() {
             continue;
