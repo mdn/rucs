@@ -34,7 +34,7 @@ struct Cli {
     concurrency: usize,
 
     /// Lower bound for the adaptive concurrency limit.
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 8, value_parser = positive_usize)]
     min_concurrency: usize,
 
     /// Upper bound for the adaptive concurrency limit.
@@ -42,11 +42,11 @@ struct Cli {
     max_concurrency: usize,
 
     /// Attempts per object before giving up.
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
     max_attempts: u32,
 
     /// Per-request timeout in seconds.
-    #[arg(long, default_value_t = 60)]
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 
     /// Seconds between throughput samples.
@@ -60,6 +60,14 @@ struct Cli {
     /// Cloud Storage XML API endpoint.
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     endpoint: String,
+}
+
+fn positive_usize(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(0) => Err("must be at least 1".to_owned()),
+        Ok(value) => Ok(value),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn parse_destination(destination: &str) -> Result<(String, String)> {
@@ -85,13 +93,24 @@ async fn gcloud_token() -> Result<String> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    let token = String::from_utf8(output.stdout)?.trim().to_owned();
+    if token.is_empty() {
+        bail!("gcloud auth print-access-token printed an empty token");
+    }
+    Ok(token)
 }
 
 async fn main_inner() -> Result<()> {
     let cli = Cli::parse();
     let (bucket, prefix) = parse_destination(&cli.destination)?;
-    let token = match cli.token {
+    if cli.min_concurrency > cli.max_concurrency {
+        bail!(
+            "--min-concurrency ({}) must not exceed --max-concurrency ({})",
+            cli.min_concurrency,
+            cli.max_concurrency
+        );
+    }
+    let token = match cli.token.filter(|token| !token.trim().is_empty()) {
         Some(token) => token,
         None => gcloud_token().await?,
     };
@@ -150,6 +169,22 @@ mod tests {
             let actual = parse_destination(destination).ok();
             let expected = expected.map(|(bucket, prefix)| (bucket.to_owned(), prefix.to_owned()));
             assert_eq!(actual, expected, "{destination}");
+        }
+    }
+
+    #[test]
+    fn zero_attempts_and_timeout_are_rejected() {
+        let cases = [
+            ("--max-attempts", "0", false),
+            ("--max-attempts", "1", true),
+            ("--timeout", "0", false),
+            ("--timeout", "1", true),
+            ("--min-concurrency", "0", false),
+            ("--min-concurrency", "1", true),
+        ];
+        for (flag, value, valid) in cases {
+            let result = Cli::try_parse_from(["rucs", "dir", "gs://bucket", flag, value]);
+            assert_eq!(result.is_ok(), valid, "{flag} {value}");
         }
     }
 }
