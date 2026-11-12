@@ -33,7 +33,6 @@ jobs:
         with:
           bin: rucs
           target: ${{ matrix.target }}
-          build-tool: ${{ matrix.build-tool }}
           profile: release-lto
 
   publish-npm:
@@ -57,6 +56,12 @@ jobs:
             --jq '.html_url')"
           echo "npm publishing run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"
 
+  publish-crate:
+    needs: upload-assets
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
       - name: Dispatch crates.io publishing
         env:
           GH_TOKEN: ${{ github.token }}
