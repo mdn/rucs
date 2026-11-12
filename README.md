@@ -2,11 +2,11 @@
 
 Rust Cloud Storage uploader: uploads a directory to Google Cloud Storage and adapts concurrency to API backpressure.
 
-- Uploads each file with one `PUT`, without preconditions, so retries are idempotent.
+- Uploads each file (following symlinks) with one `PUT`, without preconditions, so retries are idempotent.
 - Uploads in random order to avoid `429 SlowDown` on sequential keys.
 - Reads and gzips files on all CPU cores, skipping already-compressed formats.
-- Grows concurrency after an error-free window, halves it on 408/429/5xx responses, timeouts, and connection resets.
-- Retries each object with jittered exponential backoff, honouring `Retry-After`, and aborts on 401/403.
+- Grows concurrency after an error-free window, cuts it to 3/4 (at most once per 3 s) on 408/409/412/429/5xx responses, timeouts, and connection resets.
+- Retries each object with jittered exponential backoff, honouring `Retry-After`, and aborts on 401/403/404.
 - Reports files/s and MB/s every few seconds, optionally as CSV via `--stats-file`.
 
 ## Usage
