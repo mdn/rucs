@@ -12,7 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use reqwest::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, StatusCode, Url};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinSet;
@@ -85,6 +85,11 @@ enum Outcome {
 }
 
 pub async fn run(config: Config) -> Result<Summary> {
+    validate_headers(&config)?;
+    let base_url = Url::parse(&config.endpoint)
+        .with_context(|| format!("invalid endpoint {}", config.endpoint))?;
+    let client = build_client(&config)?;
+
     let mut files = collect_files(&config.source)?;
     // Writes clustered in a narrow key range hit the bucket's rate limit; in
     // random order the same upload ran more than twice as fast, unthrottled.
@@ -93,9 +98,11 @@ pub async fn run(config: Config) -> Result<Summary> {
         bail!("no files found in {}", config.source.display());
     }
 
-    let base_url = Url::parse(&config.endpoint)
-        .with_context(|| format!("invalid endpoint {}", config.endpoint))?;
-    let client = build_client(&config)?;
+    let csv = config
+        .stats_file
+        .as_deref()
+        .map(stats::create_csv)
+        .transpose()?;
     let limiter = Limiter::new(config.concurrency, CUT_INTERVAL);
     let stats = Arc::new(Stats::new(files.len() as u64));
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -103,8 +110,8 @@ pub async fn run(config: Config) -> Result<Summary> {
     let (stop, stopped) = oneshot::channel();
     let reporter = tokio::spawn({
         let (stats, limiter) = (Arc::clone(&stats), Arc::clone(&limiter));
-        let (interval, stats_file) = (config.stats_interval, config.stats_file.clone());
-        async move { stats::report(stats, limiter, interval, stats_file.as_deref(), stopped).await }
+        let interval = config.stats_interval;
+        async move { stats::report(stats, limiter, interval, csv, stopped).await }
     });
 
     // Keeps the number of buffered payloads bounded while the limit is low.
@@ -143,7 +150,7 @@ pub async fn run(config: Config) -> Result<Summary> {
     }
 
     let _ = stop.send(());
-    let summary = reporter.await??;
+    let summary = reporter.await?;
 
     if !failures.is_empty() {
         let shown = failures
@@ -169,6 +176,16 @@ async fn collect(tasks: &mut JoinSet<Result<()>>, failures: &mut Vec<anyhow::Err
     }
 }
 
+fn validate_headers(config: &Config) -> Result<()> {
+    if let Some(cache_control) = &config.cache_control {
+        HeaderValue::from_str(cache_control)
+            .with_context(|| format!("invalid --cache-control value {cache_control:?}"))?;
+    }
+    HeaderValue::from_str(&format!("Bearer {}", config.token))
+        .context("access token is not a valid HTTP header value")?;
+    Ok(())
+}
+
 fn build_client(config: &Config) -> Result<Client> {
     // One connection per request: multiplexing over HTTP/2 caused frequent
     // connection-level failures under load.
@@ -182,6 +199,9 @@ fn build_client(config: &Config) -> Result<Client> {
 }
 
 fn collect_files(source: &Path) -> Result<Vec<(PathBuf, String)>> {
+    if !source.is_dir() {
+        bail!("{} is not a directory", source.display());
+    }
     let mut files = Vec::new();
     for entry in WalkDir::new(source) {
         let entry = entry?;
@@ -319,6 +339,12 @@ async fn classify(response: reqwest::Result<reqwest::Response>) -> Outcome {
         Ok(response) => response,
         // Timeouts and resets are how an overloaded endpoint usually shows up.
         Err(error) => {
+            if error.is_builder() {
+                return Outcome::Fatal {
+                    reason: error_chain(&error),
+                    abort: true,
+                };
+            }
             let cause = if error.is_timeout() {
                 "timeout"
             } else if error.is_connect() {
@@ -361,10 +387,13 @@ async fn classify(response: reqwest::Result<reqwest::Response>) -> Outcome {
             reason,
             after,
         },
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Outcome::Fatal {
-            reason,
-            abort: true,
-        },
+        // A 404 on an object PUT means the bucket does not exist.
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
+            Outcome::Fatal {
+                reason,
+                abort: true,
+            }
+        }
         _ => Outcome::Fatal {
             reason,
             abort: false,

@@ -190,6 +190,10 @@ async fn fails_on_rejected_credentials_and_exhausted_retries() {
             expected: "401 Unauthorized",
         },
         Case {
+            status: StatusCode::NOT_FOUND,
+            expected: "404 Not Found",
+        },
+        Case {
             status: StatusCode::SERVICE_UNAVAILABLE,
             expected: "gave up after 3 attempts: 503 Service Unavailable",
         },
@@ -217,4 +221,36 @@ async fn fails_on_rejected_credentials_and_exhausted_retries() {
         assert!(error.contains(case.expected), "{}: {error}", case.status);
         assert!(bucket.objects.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fails_when_source_is_a_file() {
+    let source = tempfile::tempdir().unwrap();
+    let file = source.path().join("index.html");
+    std::fs::write(&file, "<p>hi</p>").unwrap();
+
+    let bucket = Arc::new(Bucket::default());
+    let error = format!(
+        "{:#}",
+        run(config(&file, serve(Arc::clone(&bucket)).await))
+            .await
+            .unwrap_err()
+    );
+
+    assert!(error.contains("is not a directory"), "{error}");
+    assert!(bucket.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fails_before_uploading_when_stats_file_cannot_be_created() {
+    let source = tempfile::tempdir().unwrap();
+    write_files(source.path(), 5);
+
+    let bucket = Arc::new(Bucket::default());
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.stats_file = Some(source.path().join("missing/stats.csv"));
+    let error = format!("{:#}", run(config).await.unwrap_err());
+
+    assert!(error.contains("cannot create stats file"), "{error}");
+    assert!(bucket.objects.lock().unwrap().is_empty());
 }

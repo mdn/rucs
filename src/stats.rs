@@ -141,27 +141,28 @@ impl std::fmt::Display for Summary {
     }
 }
 
+/// Creates the CSV file and writes its header.
+pub fn create_csv(path: &Path) -> Result<BufWriter<File>> {
+    let file = File::create(path)
+        .with_context(|| format!("cannot create stats file {}", path.display()))?;
+    let mut csv = BufWriter::new(file);
+    writeln!(
+        csv,
+        "elapsed_s,files,files_per_s,wire_mb_per_s,raw_mb_per_s,concurrency_limit,in_flight,retries,limit_decreases,failed"
+    )
+    .with_context(|| format!("cannot write stats file {}", path.display()))?;
+    Ok(csv)
+}
+
 /// Prints (and optionally writes as CSV) one throughput sample per interval until stopped.
+/// A CSV write error is reported once and stops the CSV output without failing the run.
 pub async fn report(
     stats: Arc<Stats>,
     limiter: Arc<Limiter>,
     interval: Duration,
-    csv_path: Option<&Path>,
+    mut csv: Option<BufWriter<File>>,
     mut stop: oneshot::Receiver<()>,
-) -> Result<Summary> {
-    let mut csv = csv_path
-        .map(|path| {
-            let file = File::create(path)
-                .with_context(|| format!("cannot create stats file {}", path.display()))?;
-            let mut csv = BufWriter::new(file);
-            writeln!(
-                csv,
-                "elapsed_s,files,files_per_s,wire_mb_per_s,raw_mb_per_s,concurrency_limit,in_flight,retries,limit_decreases,failed"
-            )?;
-            anyhow::Ok(csv)
-        })
-        .transpose()?;
-
+) -> Summary {
     let start = Instant::now();
     let mut ticker = tokio::time::interval(interval);
     ticker.tick().await;
@@ -198,15 +199,18 @@ pub async fn report(
                 limiter.limit(),
                 limiter.decreases(),
             );
-            if let Some(csv) = csv.as_mut() {
-                writeln!(
-                    csv,
+            if let Some(writer) = csv.as_mut()
+                && let Err(error) = writeln!(
+                    writer,
                     "{elapsed:.1},{},{files_per_s:.1},{wire_mb_per_s:.3},{raw_mb_per_s:.3},{},{},{retries},{},{failed}",
                     current.files,
                     limiter.limit(),
                     limiter.in_flight(),
                     limiter.decreases(),
-                )?;
+                )
+            {
+                eprintln!("warning: cannot write stats file, stopping CSV output: {error}");
+                csv = None;
             }
         }
         previous = current;
@@ -216,8 +220,10 @@ pub async fn report(
         }
     }
 
-    if let Some(mut csv) = csv {
-        csv.flush()?;
+    if let Some(mut writer) = csv
+        && let Err(error) = writer.flush()
+    {
+        eprintln!("warning: cannot write stats file: {error}");
     }
 
     let total = stats.snapshot();
@@ -237,5 +243,5 @@ pub async fn report(
     // Runs shorter than one interval never produce a sample.
     summary.peak_files_per_s = summary.peak_files_per_s.max(summary.files_per_s());
     summary.peak_wire_mb_per_s = summary.peak_wire_mb_per_s.max(summary.wire_mb_per_s());
-    Ok(summary)
+    summary
 }
