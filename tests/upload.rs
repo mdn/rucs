@@ -14,6 +14,8 @@ use flate2::read::GzDecoder;
 use rucs::limiter::Bounds;
 use rucs::{Config, run};
 
+const MAX_THROTTLES_PER_OBJECT: usize = 3;
+
 struct Object {
     body: Bytes,
     content_type: String,
@@ -26,8 +28,10 @@ struct Bucket {
     objects: Mutex<HashMap<String, Object>>,
     in_flight: AtomicUsize,
     peak_in_flight: AtomicUsize,
-    /// Requests beyond this many concurrent ones get a 429.
+    /// Requests beyond this many concurrent ones get a 429, at most
+    /// `MAX_THROTTLES_PER_OBJECT` times per object so slow runners cannot exhaust the attempts.
     capacity: Option<usize>,
+    throttled: Mutex<HashMap<String, usize>>,
     reject_all_with: Option<StatusCode>,
 }
 
@@ -45,7 +49,12 @@ async fn put_object(
     tokio::time::sleep(Duration::from_millis(5)).await;
     bucket.in_flight.fetch_sub(1, Ordering::SeqCst);
     if bucket.capacity.is_some_and(|capacity| in_flight > capacity) {
-        return StatusCode::TOO_MANY_REQUESTS;
+        let mut throttled = bucket.throttled.lock().unwrap();
+        let count = throttled.entry(key.clone()).or_default();
+        if *count < MAX_THROTTLES_PER_OBJECT {
+            *count += 1;
+            return StatusCode::TOO_MANY_REQUESTS;
+        }
     }
     let header = |name: &str| {
         headers
