@@ -11,6 +11,8 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::put;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
 use rucs::limiter::Bounds;
 use rucs::{Config, run};
@@ -22,6 +24,7 @@ struct Object {
     content_type: String,
     content_encoding: Option<String>,
     cache_control: Option<String>,
+    hash: Option<String>,
 }
 
 #[derive(Default)]
@@ -79,6 +82,7 @@ async fn put_object(
             content_type: header("content-type").unwrap_or_default(),
             content_encoding: header("content-encoding"),
             cache_control: header("cache-control"),
+            hash: header("x-goog-hash"),
         },
     );
     StatusCode::OK.into_response()
@@ -103,6 +107,7 @@ fn config(source: &Path, endpoint: String) -> Config {
         token: "token".into(),
         cache_control: Some("public, max-age=3600".into()),
         gzip_level: 6,
+        crc32c: true,
         concurrency: Bounds {
             start: 64,
             min: 2,
@@ -162,6 +167,16 @@ async fn uploads_tree_with_metadata() {
     assert_eq!(logo.content_type, "image/png");
     assert_eq!(logo.content_encoding, None);
     assert_eq!(&logo.body[..], [0x89, b'P', b'N', b'G']);
+
+    // Computed over the stored (gzipped) bytes.
+    for (key, object) in objects.iter() {
+        let expected = STANDARD.encode(crc32c::crc32c(&object.body).to_be_bytes());
+        assert_eq!(
+            object.hash.as_deref(),
+            Some(format!("crc32c={expected}").as_str()),
+            "{key}"
+        );
+    }
 
     let csv = std::fs::read_to_string(&stats_file).unwrap();
     std::fs::remove_file(&stats_file).unwrap();
@@ -272,6 +287,21 @@ async fn uploads_symlinked_files() {
     assert_eq!(summary.files, 1);
     let objects = bucket.objects.lock().unwrap();
     assert_eq!(&objects["deployments/1/link.txt"].body[..], b"linked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn omits_crc32c_when_disabled() {
+    let source = tempfile::tempdir().unwrap();
+    write_files(source.path(), 3);
+
+    let bucket = Arc::new(Bucket::default());
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.crc32c = false;
+    run(config).await.unwrap();
+
+    let objects = bucket.objects.lock().unwrap();
+    assert_eq!(objects.len(), 3);
+    assert!(objects.values().all(|object| object.hash.is_none()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
