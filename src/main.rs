@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use rucs::limiter::Bounds;
-use rucs::{Config, DEFAULT_ENDPOINT, run};
+use rucs::{Compression, Config, DEFAULT_ENDPOINT, run};
 
 /// Upload a directory to Cloud Storage, adapting concurrency to API backpressure.
 #[derive(Parser)]
@@ -28,6 +28,10 @@ struct Cli {
     /// gzip level (1-9) for compressible files; 0 disables compression.
     #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(0..=9))]
     gzip_level: u32,
+
+    /// zstd level (1-22) for compressible files, instead of gzip.
+    #[arg(long, conflicts_with = "gzip_level", value_parser = clap::value_parser!(i32).range(1..=22))]
+    zstd_level: Option<i32>,
 
     /// Do not send the CRC32C of each object for Cloud Storage to verify.
     #[arg(long)]
@@ -125,7 +129,11 @@ async fn main_inner() -> Result<()> {
         endpoint: cli.endpoint,
         token,
         cache_control: cli.cache_control,
-        gzip_level: cli.gzip_level,
+        compression: match (cli.zstd_level, cli.gzip_level) {
+            (Some(level), _) => Compression::Zstd(level),
+            (None, 0) => Compression::None,
+            (None, level) => Compression::Gzip(level),
+        },
         crc32c: !cli.no_crc32c,
         concurrency: Bounds {
             start: cli.concurrency,
@@ -178,6 +186,20 @@ mod tests {
     }
 
     #[test]
+    fn zstd_level_conflicts_with_gzip_level() {
+        let cases = [
+            (vec!["--zstd-level", "3"], true),
+            (vec!["--zstd-level", "3", "--gzip-level", "6"], false),
+        ];
+        for (args, valid) in cases {
+            let argv = ["rucs", "dir", "gs://bucket"]
+                .into_iter()
+                .chain(args.clone());
+            assert_eq!(Cli::try_parse_from(argv).is_ok(), valid, "{args:?}");
+        }
+    }
+
+    #[test]
     fn zero_attempts_and_timeout_are_rejected() {
         let cases = [
             ("--max-attempts", "0", false),
@@ -186,6 +208,8 @@ mod tests {
             ("--timeout", "1", true),
             ("--min-concurrency", "0", false),
             ("--min-concurrency", "1", true),
+            ("--zstd-level", "0", false),
+            ("--zstd-level", "3", true),
         ];
         for (flag, value, valid) in cases {
             let result = Cli::try_parse_from(["rucs", "dir", "gs://bucket", flag, value]);

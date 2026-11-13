@@ -15,7 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
 use rucs::limiter::Bounds;
-use rucs::{Config, run};
+use rucs::{Compression, Config, run};
 
 const MAX_THROTTLES_PER_OBJECT: usize = 3;
 
@@ -108,7 +108,7 @@ fn config(source: &Path, endpoint: String) -> Config {
         endpoint,
         token: "token".into(),
         cache_control: Some("public, max-age=3600".into()),
-        gzip_level: 6,
+        compression: Compression::Gzip(6),
         crc32c: true,
         concurrency: Bounds {
             start: 64,
@@ -283,7 +283,7 @@ async fn uploads_symlinked_files() {
 
     let bucket = Arc::new(Bucket::default());
     let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
-    config.gzip_level = 0;
+    config.compression = Compression::None;
     let summary = run(config).await.unwrap();
 
     assert_eq!(summary.files, 1);
@@ -340,17 +340,17 @@ async fn retries_after_zero_retry_after() {
 #[tokio::test(flavor = "multi_thread")]
 async fn sends_content_length_for_empty_files() {
     struct Case {
-        gzip_level: u32,
+        compression: Compression,
         file: &'static str,
     }
     let cases = [
         Case {
-            gzip_level: 0,
+            compression: Compression::None,
             file: "empty.css",
         },
         // Already-compressed formats are never gzipped.
         Case {
-            gzip_level: 6,
+            compression: Compression::Gzip(6),
             file: "empty.png",
         },
     ];
@@ -360,11 +360,60 @@ async fn sends_content_length_for_empty_files() {
 
         let bucket = Arc::new(Bucket::default());
         let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
-        config.gzip_level = case.gzip_level;
+        config.compression = case.compression;
         run(config).await.unwrap();
 
         let objects = bucket.objects.lock().unwrap();
         let object = &objects[&format!("deployments/1/{}", case.file)];
         assert_eq!(object.content_length.as_deref(), Some("0"), "{}", case.file);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stores_compressible_files_with_content_encoding() {
+    struct Case {
+        compression: Compression,
+        encoding: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            compression: Compression::None,
+            encoding: None,
+        },
+        Case {
+            compression: Compression::Gzip(1),
+            encoding: Some("gzip"),
+        },
+        Case {
+            compression: Compression::Zstd(3),
+            encoding: Some("zstd"),
+        },
+    ];
+    let html = "<p>page</p>".repeat(50);
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("index.html"), &html).unwrap();
+
+        let bucket = Arc::new(Bucket::default());
+        let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+        config.compression = case.compression;
+        run(config).await.unwrap();
+
+        let objects = bucket.objects.lock().unwrap();
+        let object = &objects["deployments/1/index.html"];
+        let label = format!("{:?}", case.compression);
+        assert_eq!(object.content_encoding.as_deref(), case.encoding, "{label}");
+        let decoded = match case.encoding {
+            None => object.body.to_vec(),
+            Some("gzip") => {
+                let mut decoded = Vec::new();
+                GzDecoder::new(&object.body[..])
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+                decoded
+            }
+            Some(_) => zstd::decode_all(&object.body[..]).unwrap(),
+        };
+        assert_eq!(decoded, html.as_bytes(), "{label}");
     }
 }

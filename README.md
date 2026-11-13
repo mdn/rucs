@@ -4,7 +4,7 @@ Rust Cloud Storage uploader: uploads a directory to Google Cloud Storage and ada
 
 - Uploads each file (following symlinks) with one `PUT`, without preconditions, so retries are idempotent.
 - Uploads in random order to avoid `429 SlowDown` on sequential keys.
-- Reads and gzips files on all CPU cores, skipping already-compressed formats.
+- Reads and compresses files on all CPU cores (gzip by default, `--zstd-level` for zstd), skipping already-compressed formats.
 - Sends the CRC32C of each stored body (`x-goog-hash`), so Cloud Storage rejects corrupted uploads; `--no-crc32c` disables it.
 - Grows concurrency after an error-free window, cuts it to 3/4 (at most once per 3 s) on 408/409/412/429/5xx responses, timeouts, and connection resets.
 - Retries each object with jittered exponential backoff, honouring `Retry-After`, and aborts on 401/403/404.

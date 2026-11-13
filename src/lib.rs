@@ -12,7 +12,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use flate2::Compression;
 use flate2::write::GzEncoder;
 use reqwest::header::{
     CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER,
@@ -28,7 +27,7 @@ use stats::{Stats, Summary};
 
 pub const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
 
-/// Formats that are already compressed, where gzip only costs CPU.
+/// Formats that are already compressed, where compression only costs CPU.
 const INCOMPRESSIBLE: &[&str] = &[
     "avif", "br", "gif", "gz", "ico", "jpeg", "jpg", "mp3", "mp4", "ogg", "pdf", "png", "webm",
     "webp", "woff", "woff2", "zip", "zst",
@@ -39,6 +38,16 @@ const CUT_INTERVAL: Duration = Duration::from_secs(3);
 const CONFLICT_WINDOW: Duration = Duration::from_secs(2);
 const MAX_REPORTED_FAILURES: usize = 20;
 
+/// `Content-Encoding` to store compressible files with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    None,
+    /// Level 1-9.
+    Gzip(u32),
+    /// Level 1-22.
+    Zstd(i32),
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub source: PathBuf,
@@ -47,8 +56,7 @@ pub struct Config {
     pub endpoint: String,
     pub token: String,
     pub cache_control: Option<String>,
-    /// 0 uploads everything uncompressed.
-    pub gzip_level: u32,
+    pub compression: Compression,
     /// Send the CRC32C of each body so Cloud Storage rejects corrupted uploads.
     pub crc32c: bool,
     pub concurrency: Bounds,
@@ -73,7 +81,8 @@ struct Shared {
 struct Payload {
     body: Bytes,
     raw_len: u64,
-    gzipped: bool,
+    /// `Content-Encoding` of `body`, if compressed.
+    encoding: Option<&'static str>,
     /// Base64 big-endian CRC32C of `body`, as expected by `x-goog-hash`.
     crc32c: Option<String>,
 }
@@ -242,34 +251,37 @@ fn object_url(base: &Url, bucket: &str, prefix: &str, key: &str) -> Result<Url> 
     Ok(url)
 }
 
-fn should_gzip(path: &Path) -> bool {
+fn should_compress(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_none_or(|extension| !INCOMPRESSIBLE.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
-fn prepare(path: &Path, gzip_level: u32, crc32c: bool) -> Result<Payload> {
+fn prepare(path: &Path, compression: Compression, crc32c: bool) -> Result<Payload> {
     let raw = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let raw_len = raw.len() as u64;
-    if gzip_level == 0 || !should_gzip(path) {
-        return Ok(Payload {
-            crc32c: crc32c.then(|| checksum(&raw)),
-            body: raw.into(),
-            raw_len,
-            gzipped: false,
-        });
-    }
-    let mut encoder = GzEncoder::new(
-        Vec::with_capacity(raw.len() / 3),
-        Compression::new(gzip_level),
-    );
-    encoder.write_all(&raw)?;
-    let body = encoder.finish()?;
+    let compression = if should_compress(path) {
+        compression
+    } else {
+        Compression::None
+    };
+    let (body, encoding) = match compression {
+        Compression::None => (raw, None),
+        Compression::Gzip(level) => {
+            let mut encoder = GzEncoder::new(
+                Vec::with_capacity(raw.len() / 3),
+                flate2::Compression::new(level),
+            );
+            encoder.write_all(&raw)?;
+            (encoder.finish()?, Some("gzip"))
+        }
+        Compression::Zstd(level) => (zstd::bulk::compress(&raw, level)?, Some("zstd")),
+    };
     Ok(Payload {
         crc32c: crc32c.then(|| checksum(&body)),
         body: body.into(),
         raw_len,
-        gzipped: true,
+        encoding,
     })
 }
 
@@ -281,8 +293,8 @@ async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
     let config = &shared.config;
     let payload = {
         let _cpu = shared.cpu.acquire().await?;
-        let (path, level, crc32c) = (path.to_owned(), config.gzip_level, config.crc32c);
-        tokio::task::spawn_blocking(move || prepare(&path, level, crc32c)).await??
+        let (path, compression, crc32c) = (path.to_owned(), config.compression, config.crc32c);
+        tokio::task::spawn_blocking(move || prepare(&path, compression, crc32c)).await??
     };
     let url = object_url(&shared.base_url, &config.bucket, &config.prefix, key)?;
     let content_type = mime_guess::from_path(path).first_or_octet_stream();
@@ -303,8 +315,8 @@ async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
                 // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
                 .header(CONTENT_LENGTH, payload.body.len())
                 .body(payload.body.clone());
-            if payload.gzipped {
-                request = request.header(CONTENT_ENCODING, "gzip");
+            if let Some(encoding) = payload.encoding {
+                request = request.header(CONTENT_ENCODING, encoding);
             }
             if let Some(crc32c) = &payload.crc32c {
                 request = request.header("x-goog-hash", format!("crc32c={crc32c}"));
@@ -495,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn gzip_skips_compressed_formats() {
+    fn compression_skips_compressed_formats() {
         let cases = [
             ("index.html", true),
             ("index.json", true),
@@ -505,7 +517,7 @@ mod tests {
             ("font.woff2", false),
         ];
         for (path, expected) in cases {
-            assert_eq!(should_gzip(Path::new(path)), expected, "{path}");
+            assert_eq!(should_compress(Path::new(path)), expected, "{path}");
         }
     }
 }
