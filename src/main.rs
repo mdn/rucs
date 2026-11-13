@@ -25,13 +25,13 @@ struct Cli {
     #[arg(long)]
     cache_control: Option<String>,
 
-    /// gzip level (1-9) for compressible files; 0 disables compression.
-    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(0..=9))]
-    gzip_level: u32,
+    /// zstd level (1-22) for compressible files.
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=22))]
+    zstd_level: i32,
 
-    /// zstd level (1-22) for compressible files, instead of gzip.
-    #[arg(long, conflicts_with = "gzip_level", value_parser = clap::value_parser!(i32).range(1..=22))]
-    zstd_level: Option<i32>,
+    /// gzip level (1-9) for compressible files, instead of zstd; 0 disables compression.
+    #[arg(long, conflicts_with = "zstd_level", value_parser = clap::value_parser!(u32).range(0..=9))]
+    gzip_level: Option<u32>,
 
     /// Do not send the CRC32C of each object for Cloud Storage to verify.
     #[arg(long)]
@@ -89,6 +89,14 @@ fn parse_destination(destination: &str) -> Result<(String, String)> {
     Ok((bucket.to_owned(), prefix.trim_matches('/').to_owned()))
 }
 
+fn compression(cli: &Cli) -> Compression {
+    match cli.gzip_level {
+        Some(0) => Compression::None,
+        Some(level) => Compression::Gzip(level),
+        None => Compression::Zstd(cli.zstd_level),
+    }
+}
+
 async fn gcloud_token() -> Result<String> {
     let output = tokio::process::Command::new("gcloud")
         .args(["auth", "print-access-token"])
@@ -110,6 +118,7 @@ async fn gcloud_token() -> Result<String> {
 
 async fn main_inner() -> Result<()> {
     let cli = Cli::parse();
+    let compression = compression(&cli);
     let (bucket, prefix) = parse_destination(&cli.destination)?;
     if cli.min_concurrency > cli.max_concurrency {
         bail!(
@@ -129,11 +138,7 @@ async fn main_inner() -> Result<()> {
         endpoint: cli.endpoint,
         token,
         cache_control: cli.cache_control,
-        compression: match (cli.zstd_level, cli.gzip_level) {
-            (Some(level), _) => Compression::Zstd(level),
-            (None, 0) => Compression::None,
-            (None, level) => Compression::Gzip(level),
-        },
+        compression,
         crc32c: !cli.no_crc32c,
         concurrency: Bounds {
             start: cli.concurrency,
@@ -186,16 +191,21 @@ mod tests {
     }
 
     #[test]
-    fn zstd_level_conflicts_with_gzip_level() {
-        let cases = [
-            (vec!["--zstd-level", "3"], true),
-            (vec!["--zstd-level", "3", "--gzip-level", "6"], false),
+    fn compression_defaults_to_zstd_3() {
+        let cases: [(&[&str], Option<Compression>); 6] = [
+            (&[], Some(Compression::Zstd(3))),
+            (&["--zstd-level", "1"], Some(Compression::Zstd(1))),
+            (&["--gzip-level", "6"], Some(Compression::Gzip(6))),
+            (&["--gzip-level", "0"], Some(Compression::None)),
+            (&["--zstd-level", "3", "--gzip-level", "6"], None),
+            (&["--gzip-level", "10"], None),
         ];
-        for (args, valid) in cases {
+        for (args, expected) in cases {
             let argv = ["rucs", "dir", "gs://bucket"]
                 .into_iter()
-                .chain(args.clone());
-            assert_eq!(Cli::try_parse_from(argv).is_ok(), valid, "{args:?}");
+                .chain(args.iter().copied());
+            let actual = Cli::try_parse_from(argv).ok().map(|cli| compression(&cli));
+            assert_eq!(actual, expected, "{args:?}");
         }
     }
 
