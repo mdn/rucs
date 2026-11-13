@@ -14,7 +14,9 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use reqwest::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use reqwest::header::{
+    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER,
+};
 use reqwest::{Client, StatusCode, Url};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinSet;
@@ -298,6 +300,8 @@ async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
                 .put(url.clone())
                 .bearer_auth(&config.token)
                 .header(CONTENT_TYPE, content_type.as_ref())
+                // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
+                .header(CONTENT_LENGTH, payload.body.len())
                 .body(payload.body.clone());
             if payload.gzipped {
                 request = request.header(CONTENT_ENCODING, "gzip");

@@ -25,6 +25,7 @@ struct Object {
     content_encoding: Option<String>,
     cache_control: Option<String>,
     hash: Option<String>,
+    content_length: Option<String>,
 }
 
 #[derive(Default)]
@@ -83,6 +84,7 @@ async fn put_object(
             content_encoding: header("content-encoding"),
             cache_control: header("cache-control"),
             hash: header("x-goog-hash"),
+            content_length: header("content-length"),
         },
     );
     StatusCode::OK.into_response()
@@ -333,4 +335,36 @@ async fn retries_after_zero_retry_after() {
 
     assert_eq!(summary.files, 20);
     assert_eq!(summary.retry_causes.get("429"), Some(&20));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sends_content_length_for_empty_files() {
+    struct Case {
+        gzip_level: u32,
+        file: &'static str,
+    }
+    let cases = [
+        Case {
+            gzip_level: 0,
+            file: "empty.css",
+        },
+        // Already-compressed formats are never gzipped.
+        Case {
+            gzip_level: 6,
+            file: "empty.png",
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join(case.file), "").unwrap();
+
+        let bucket = Arc::new(Bucket::default());
+        let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+        config.gzip_level = case.gzip_level;
+        run(config).await.unwrap();
+
+        let objects = bucket.objects.lock().unwrap();
+        let object = &objects[&format!("deployments/1/{}", case.file)];
+        assert_eq!(object.content_length.as_deref(), Some("0"), "{}", case.file);
+    }
 }
