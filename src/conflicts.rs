@@ -31,22 +31,39 @@ impl fmt::Display for Neighbour {
 /// Remembers recent request starts per folder, to explain `409 FolderAlreadyExists`.
 pub struct Conflicts {
     window: Duration,
-    recent: Mutex<BTreeMap<String, Vec<(Instant, String)>>>,
+    recent: Mutex<Recent>,
+}
+
+struct Recent {
+    by_folder: BTreeMap<String, Vec<(Instant, String)>>,
+    swept: Instant,
 }
 
 impl Conflicts {
     pub fn new(window: Duration) -> Self {
         Self {
             window,
-            recent: Mutex::default(),
+            recent: Mutex::new(Recent {
+                by_folder: BTreeMap::new(),
+                swept: Instant::now(),
+            }),
         }
     }
 
     pub fn started(&self, key: &str) {
         let now = Instant::now();
+        let is_recent = |at: &Instant| now.duration_since(*at) < self.window;
         let mut recent = self.recent.lock().unwrap();
-        let entries = recent.entry(folder(key).to_owned()).or_default();
-        entries.retain(|(at, other)| other != key && now.duration_since(*at) < self.window);
+        // Once per window, so that the map holds recently written folders only.
+        if !is_recent(&recent.swept) {
+            recent.swept = now;
+            recent.by_folder.retain(|_, entries| {
+                entries.retain(|(at, _)| is_recent(at));
+                !entries.is_empty()
+            });
+        }
+        let entries = recent.by_folder.entry(folder(key).to_owned()).or_default();
+        entries.retain(|(at, other)| other != key && is_recent(at));
         entries.push((now, key.to_owned()));
     }
 
@@ -57,7 +74,7 @@ impl Conflicts {
                 .iter()
                 .any(|(at, other)| other != except && now.duration_since(*at) < self.window)
         };
-        let recent = self.recent.lock().unwrap();
+        let recent = &self.recent.lock().unwrap().by_folder;
         let folder = folder(key);
 
         if recent.get(folder).is_some_and(|e| is_recent(e, key)) {
@@ -76,6 +93,7 @@ impl Conflicts {
         let descendant = if folder.is_empty() {
             recent.iter().any(|(_, e)| is_recent(e, key))
         } else {
+            // `0` follows `/`, so this covers every folder starting with `{folder}/`.
             let (from, to) = (format!("{folder}/"), format!("{folder}0"));
             recent.range(from..to).any(|(_, e)| is_recent(e, key))
         };
@@ -149,6 +167,16 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn forgets_folders_without_recent_writers() {
+        let conflicts = Conflicts::new(Duration::ZERO);
+        for key in ["a/index.html", "b/index.html", "c/index.html"] {
+            conflicts.started(key);
+        }
+        let recent = conflicts.recent.lock().unwrap();
+        assert_eq!(recent.by_folder.keys().collect::<Vec<_>>(), ["c"]);
     }
 
     #[test]
