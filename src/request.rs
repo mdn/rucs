@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use reqwest::header::RETRY_AFTER;
-use reqwest::{Client, RequestBuilder, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
@@ -23,6 +23,15 @@ pub(crate) struct Shared {
     pub(crate) cpu: Semaphore,
     pub(crate) conflicts: Conflicts,
     pub(crate) abort: AtomicBool,
+}
+
+impl Shared {
+    /// Starts an authorized request.
+    pub(crate) fn request(&self, method: Method, url: Url) -> RequestBuilder {
+        self.client
+            .request(method, url)
+            .bearer_auth(&self.config.token.0)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,7 +75,7 @@ pub(crate) enum Sent {
 
 /// Sends the request built by `build` until it is accepted, with the shared limiter and backoff.
 pub(crate) async fn send(
-    shared: &Arc<Shared>,
+    shared: &Shared,
     op: Op,
     key: &str,
     build: impl Fn() -> RequestBuilder,

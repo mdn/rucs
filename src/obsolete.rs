@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
+use reqwest::Method;
 use serde::Deserialize;
 use tokio::task::JoinSet;
 
@@ -47,7 +48,7 @@ fn is_kept(key: &str, keep: &[&str]) -> bool {
     })
 }
 
-async fn list_objects(shared: &Arc<Shared>, prefix: &str) -> Result<Vec<Listed>> {
+async fn list_objects(shared: &Shared, prefix: &str) -> Result<Vec<Listed>> {
     let config = &shared.config;
     let mut objects = Vec::new();
     let mut page_token: Option<String> = None;
@@ -67,7 +68,7 @@ async fn list_objects(shared: &Arc<Shared>, prefix: &str) -> Result<Vec<Listed>>
                 query.append_pair("pageToken", token);
             }
         }
-        let request = || shared.client.get(url.clone()).bearer_auth(&config.token.0);
+        let request = || shared.request(Method::GET, url.clone());
         let Sent::Done(body) = send(shared, Op::List, prefix, request)
             .await
             .context("cannot list objects")?
@@ -83,14 +84,12 @@ async fn list_objects(shared: &Arc<Shared>, prefix: &str) -> Result<Vec<Listed>>
     }
 }
 
-async fn delete_object(shared: &Arc<Shared>, name: &str, generation: &str) -> Result<Sent> {
+async fn delete_object(shared: &Shared, name: &str, generation: &str) -> Result<Sent> {
     let config = &shared.config;
     let url = object_url(&shared.base_url, &config.bucket, "", name)?;
     send(shared, Op::Delete, name, || {
         shared
-            .client
-            .delete(url.clone())
-            .bearer_auth(&config.token.0)
+            .request(Method::DELETE, url.clone())
             // A replacement after listing must survive.
             .header("x-goog-if-generation-match", generation)
     })

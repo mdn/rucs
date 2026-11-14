@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
-use reqwest::{Client, Url};
+use reqwest::{Client, Method, Url};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinSet;
 
@@ -178,7 +178,7 @@ fn build_client(config: &Config) -> Result<Client> {
         .context("cannot build HTTP client")
 }
 
-async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
+async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
     let config = &shared.config;
     let payload = {
         let _cpu = shared.cpu.acquire().await?;
@@ -190,9 +190,7 @@ async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
 
     send(shared, Op::Put, key, || {
         let mut request = shared
-            .client
-            .put(url.clone())
-            .bearer_auth(&config.token.0)
+            .request(Method::PUT, url.clone())
             .header(CONTENT_TYPE, content_type.as_ref())
             // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
             .header(CONTENT_LENGTH, payload.body.len())
