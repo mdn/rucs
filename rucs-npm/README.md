@@ -22,3 +22,5 @@ npm pack
 ## Releasing
 
 Merging the release-please PR creates a GitHub release. That builds the binaries for all platforms and dispatches `publish-npm.yml` on the release tag, which publishes the platform packages, then `@mdn/rucs`, with provenance. It also dispatches `publish-crate.yml` on the release tag, which publishes to crates.io via trusted publishing.
+
+If publishing to npm fails because of the workflow itself, fix it on `main` and run `publish-npm.yml` there with the release tag as `recovery_tag`. The `npm` environment therefore allows `main` in addition to `v*` tags.

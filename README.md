@@ -31,7 +31,35 @@ After a fully successful upload, `--delete-obsolete` lists the destination prefi
 - Folder placeholder objects (names ending in `/`) are never deleted.
 - Deleting does not coordinate with other writers to the same prefix; serialize deployments.
 
-The access token comes from `GCS_ACCESS_TOKEN`, falling back to `gcloud auth print-access-token`. See `rucs --help` for all options.
+See `rucs --help` for all options.
+
+### Authentication and permissions
+
+The OAuth access token comes from `GCS_ACCESS_TOKEN`, falling back to `gcloud auth print-access-token`. Prefer the environment variable over `--token`, which is visible in the process list.
+
+The token is not refreshed: access tokens usually expire after one hour, and a run that outlasts its token aborts on the first `401`.
+
+Uploading needs `storage.objects.create`, plus `storage.objects.delete` to overwrite existing objects. `--delete-obsolete` also needs `storage.objects.list`. The `roles/storage.objectUser` role covers all of them.
+
+### Output and exit status
+
+Progress samples and the final summary go to standard output, errors and the first retry of each kind to standard error.
+
+| Exit status | Meaning                                                                                           |
+| ----------- | ------------------------------------------------------------------------------------------------- |
+| `0`         | Every file was uploaded, and every obsolete object deleted if requested.                          |
+| `1`         | An upload or deletion failed, or the input was invalid. Nothing is deleted after a failed upload. |
+| `2`         | The command line could not be parsed.                                                             |
+
+## Limitations
+
+- rucs does not compare the source with the destination: every run uploads every file. Unlike `gcloud storage rsync`, it is meant for deployments that replace a whole prefix.
+- Every regular file below the source is uploaded, including dotfiles. Symlinks are followed, also to targets outside the source directory.
+- Each file is read into memory and sent in one request, and up to twice the concurrency limit of prepared files are held at once. This suits many small files, not multi-gigabyte ones.
+- Cloud Storage only decompresses gzip on the fly ([decompressive transcoding](https://cloud.google.com/storage/docs/transcoding)). Objects stored with `Content-Encoding: zstd` (the default) are served as stored, so every client must accept zstd; use `--gzip-level` otherwise.
+- File names must be valid UTF-8.
+
+Only the command-line interface is supported. The `rucs` crate exposes no stable Rust API.
 
 ## Installation
 
@@ -48,6 +76,10 @@ npx @mdn/rucs <source-dir> gs://<bucket>/<prefix>
 ```
 
 Set `RUCS_BINARY_PATH` to use a different binary. See [`rucs-npm`](rucs-npm/README.md) for the package layout.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). To report a security issue, follow [SECURITY.md](SECURITY.md).
 
 ## License
 
