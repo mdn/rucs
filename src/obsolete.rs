@@ -1,19 +1,18 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
-use tokio::task::JoinSet;
 
-use crate::MAX_REPORTED_FAILURES;
 use crate::config::Obsolete;
 use crate::request::{Op, Shared, object_url, send};
 use crate::stats::PhaseTimes;
+use crate::tasks::run_all;
 
 const LIST_PAGE_SIZE: usize = 1000;
+const MAX_LISTED_OBSOLETE: usize = 20;
 
 #[doc(hidden)]
 /// What `Obsolete` found and did.
@@ -145,66 +144,33 @@ pub(crate) async fn delete_obsolete(
         "deleting"
     };
     eprintln!("{verb} {} obsolete objects under {prefix}", obsolete.len());
-    for object in obsolete.iter().take(MAX_REPORTED_FAILURES) {
+    for object in obsolete.iter().take(MAX_LISTED_OBSOLETE) {
         eprintln!("  {}", object.name);
     }
-    if obsolete.len() > MAX_REPORTED_FAILURES {
-        eprintln!("  ... and {} more", obsolete.len() - MAX_REPORTED_FAILURES);
+    if obsolete.len() > MAX_LISTED_OBSOLETE {
+        eprintln!("  ... and {} more", obsolete.len() - MAX_LISTED_OBSOLETE);
     }
     if options.dry_run {
         return Ok(deletion);
     }
 
     let deleting = Instant::now();
-    let mut failures = Vec::new();
-    let mut tasks = JoinSet::new();
-    for object in obsolete {
-        while tasks.len() >= shared.limiter.limit() * 2 {
-            reap(&mut tasks, &mut deletion, &mut failures).await;
-        }
-        if shared.abort.load(Ordering::Relaxed) {
-            break;
-        }
-        let shared = Arc::clone(shared);
-        tasks.spawn(async move {
-            delete_object(&shared, &object.name, &object.generation)
-                .await
-                .with_context(|| object.name)
-        });
-    }
-    while !tasks.is_empty() {
-        reap(&mut tasks, &mut deletion, &mut failures).await;
-    }
+    let finished = run_all(shared, obsolete, |shared, object| async move {
+        delete_object(&shared, &object.name, &object.generation)
+            .await
+            .with_context(|| object.name)
+    })
+    .await;
     times.delete = deleting.elapsed();
 
-    if !failures.is_empty() {
-        let shown = failures
-            .iter()
-            .take(MAX_REPORTED_FAILURES)
-            .map(|error| format!("  {error:#}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        bail!(
-            "{} of {} deletions failed:\n{shown}",
-            failures.len(),
-            deletion.found
-        );
-    }
+    let found = deletion.found;
+    let deleted = finished.into_result(|failed| format!("{failed} of {found} deletions failed"))?;
+    deletion.changed = deleted
+        .iter()
+        .filter(|deleted| matches!(deleted, Deleted::Changed))
+        .count() as u64;
+    deletion.deleted = deleted.len() as u64 - deletion.changed;
     Ok(deletion)
-}
-
-async fn reap(
-    tasks: &mut JoinSet<Result<Deleted>>,
-    deletion: &mut Deletion,
-    failures: &mut Vec<anyhow::Error>,
-) {
-    match tasks.join_next().await {
-        Some(Ok(Ok(Deleted::Gone))) => deletion.deleted += 1,
-        Some(Ok(Ok(Deleted::Changed))) => deletion.changed += 1,
-        Some(Ok(Err(error))) => failures.push(error),
-        Some(Err(error)) => failures.push(anyhow!(error)),
-        None => {}
-    }
 }
 
 #[cfg(test)]
