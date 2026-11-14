@@ -1,6 +1,16 @@
+//! `rucs` is a command-line tool that uploads a directory to Google Cloud Storage.
+//!
+//! This library only backs the `rucs` binary and its tests. It is not a supported
+//! API and changes without notice between releases; see the
+//! [README](https://github.com/mdn/rucs#readme) for the command-line interface.
+
+#[doc(hidden)]
 pub mod conflicts;
+#[doc(hidden)]
 pub mod limiter;
+#[doc(hidden)]
 pub mod order;
+#[doc(hidden)]
 pub mod stats;
 
 use std::collections::HashSet;
@@ -29,6 +39,7 @@ use limiter::{Bounds, Limiter};
 use order::Order;
 use stats::{PhaseTimes, Stats, Summary};
 
+#[doc(hidden)]
 pub const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
 
 /// Formats that are already compressed, where compression only costs CPU.
@@ -43,6 +54,7 @@ const CONFLICT_WINDOW: Duration = Duration::from_secs(2);
 const MAX_REPORTED_FAILURES: usize = 20;
 const LIST_PAGE_SIZE: usize = 1000;
 
+#[doc(hidden)]
 /// `Content-Encoding` to store compressible files with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compression {
@@ -53,6 +65,7 @@ pub enum Compression {
     Zstd(i32),
 }
 
+#[doc(hidden)]
 /// Deletes objects under the destination prefix that the upload did not write.
 #[derive(Clone, Debug, Default)]
 pub struct Obsolete {
@@ -62,6 +75,7 @@ pub struct Obsolete {
     pub dry_run: bool,
 }
 
+#[doc(hidden)]
 /// What `Obsolete` found and did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Deletion {
@@ -73,6 +87,7 @@ pub struct Deletion {
 }
 
 /// OAuth access token, kept out of `Debug` output.
+#[doc(hidden)]
 #[derive(Clone)]
 pub struct Token(String);
 
@@ -88,6 +103,7 @@ impl std::fmt::Debug for Token {
     }
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct Config {
     pub source: PathBuf,
@@ -153,6 +169,7 @@ enum Outcome {
     },
 }
 
+#[doc(hidden)]
 pub async fn run(config: Config) -> Result<Summary> {
     validate_headers(&config)?;
     if config.delete_obsolete.is_some() && config.prefix.is_empty() {
