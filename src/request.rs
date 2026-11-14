@@ -379,13 +379,26 @@ mod tests {
 
     #[test]
     fn cause_is_displayed_as_in_the_statistics() {
+        struct Case {
+            cause: Cause,
+            expected: &'static str,
+        }
         let cases = [
-            (Cause::Timeout, "timeout"),
-            (Cause::Status(StatusCode::TOO_MANY_REQUESTS), "429"),
-            (Cause::Conflict(Neighbour::Sibling), "409 next to sibling"),
+            Case {
+                cause: Cause::Timeout,
+                expected: "timeout",
+            },
+            Case {
+                cause: Cause::Status(StatusCode::TOO_MANY_REQUESTS),
+                expected: "429",
+            },
+            Case {
+                cause: Cause::Conflict(Neighbour::Sibling),
+                expected: "409 next to sibling",
+            },
         ];
-        for (cause, expected) in cases {
-            assert_eq!(cause.to_string(), expected);
+        for case in cases {
+            assert_eq!(case.cause.to_string(), case.expected);
         }
     }
 

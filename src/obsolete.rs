@@ -179,16 +179,46 @@ mod tests {
 
     #[test]
     fn keep_matches_whole_path_segments() {
-        let cases = [
-            ("static/a.js", true),
-            ("static", true),
-            ("static-old/a.js", false),
-            ("en-us/static/a.js", false),
-            ("other/a.js", false),
-        ];
-        for (key, expected) in cases {
-            assert_eq!(is_kept(key, &["static"]), expected, "{key}");
+        struct Case {
+            key: &'static str,
+            keep: &'static [&'static str],
+            expected: bool,
         }
-        assert!(!is_kept("static/a.js", &[]), "no kept prefixes");
+        let cases = [
+            Case {
+                key: "static/a.js",
+                keep: &["static"],
+                expected: true,
+            },
+            Case {
+                key: "static",
+                keep: &["static"],
+                expected: true,
+            },
+            Case {
+                key: "static-old/a.js",
+                keep: &["static"],
+                expected: false,
+            },
+            Case {
+                key: "en-us/static/a.js",
+                keep: &["static"],
+                expected: false,
+            },
+            Case {
+                key: "other/a.js",
+                keep: &["static"],
+                expected: false,
+            },
+            Case {
+                key: "static/a.js",
+                keep: &[],
+                expected: false,
+            },
+        ];
+        for case in cases {
+            let actual = is_kept(case.key, case.keep);
+            assert_eq!(actual, case.expected, "{} in {:?}", case.key, case.keep);
+        }
     }
 }

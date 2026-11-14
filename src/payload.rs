@@ -72,24 +72,60 @@ mod tests {
 
     #[test]
     fn checksum_is_base64_big_endian_crc32c() {
-        let cases: [(&[u8], &str); 2] = [(b"", "AAAAAA=="), (b"123456789", "4waSgw==")];
-        for (body, expected) in cases {
-            assert_eq!(checksum(body), expected, "{body:?}");
+        struct Case {
+            body: &'static [u8],
+            expected: &'static str,
+        }
+        let cases = [
+            Case {
+                body: b"",
+                expected: "AAAAAA==",
+            },
+            Case {
+                body: b"123456789",
+                expected: "4waSgw==",
+            },
+        ];
+        for case in cases {
+            assert_eq!(checksum(case.body), case.expected, "{:?}", case.body);
         }
     }
 
     #[test]
     fn compression_skips_compressed_formats() {
+        struct Case {
+            path: &'static str,
+            expected: bool,
+        }
         let cases = [
-            ("index.html", true),
-            ("index.json", true),
-            ("contributors.txt", true),
-            ("no-extension", true),
-            ("photo.PNG", false),
-            ("font.woff2", false),
+            Case {
+                path: "index.html",
+                expected: true,
+            },
+            Case {
+                path: "index.json",
+                expected: true,
+            },
+            Case {
+                path: "contributors.txt",
+                expected: true,
+            },
+            Case {
+                path: "no-extension",
+                expected: true,
+            },
+            Case {
+                path: "photo.PNG",
+                expected: false,
+            },
+            Case {
+                path: "font.woff2",
+                expected: false,
+            },
         ];
-        for (path, expected) in cases {
-            assert_eq!(should_compress(Path::new(path)), expected, "{path}");
+        for case in cases {
+            let actual = should_compress(Path::new(case.path));
+            assert_eq!(actual, case.expected, "{}", case.path);
         }
     }
 }

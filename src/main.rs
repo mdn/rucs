@@ -202,74 +202,158 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    const ARGV: [&str; 3] = ["rucs", "dir", "gs://bucket"];
+
+    fn parse(args: &[&str]) -> Option<Cli> {
+        Cli::try_parse_from(ARGV.into_iter().chain(args.iter().copied())).ok()
+    }
+
     #[test]
     fn destination_is_split_into_bucket_and_prefix() {
+        struct Case {
+            destination: &'static str,
+            expected: Option<(&'static str, &'static str)>,
+        }
         let cases = [
-            ("gs://bucket", Some(("bucket", ""))),
-            ("gs://bucket/", Some(("bucket", ""))),
-            (
-                "gs://bucket/deployments/1/",
-                Some(("bucket", "deployments/1")),
-            ),
-            ("bucket/prefix", None),
-            ("gs:///prefix", None),
-            ("gs://bucket/a//b", None),
-            ("gs://bucket/a/../b", None),
-            ("gs://bucket/./a", None),
+            Case {
+                destination: "gs://bucket",
+                expected: Some(("bucket", "")),
+            },
+            Case {
+                destination: "gs://bucket/",
+                expected: Some(("bucket", "")),
+            },
+            Case {
+                destination: "gs://bucket/deployments/1/",
+                expected: Some(("bucket", "deployments/1")),
+            },
+            Case {
+                destination: "bucket/prefix",
+                expected: None,
+            },
+            Case {
+                destination: "gs:///prefix",
+                expected: None,
+            },
+            Case {
+                destination: "gs://bucket/a//b",
+                expected: None,
+            },
+            Case {
+                destination: "gs://bucket/a/../b",
+                expected: None,
+            },
+            Case {
+                destination: "gs://bucket/./a",
+                expected: None,
+            },
         ];
-        for (destination, expected) in cases {
-            let actual = parse_destination(destination).ok();
-            let expected = expected.map(|(bucket, prefix)| (bucket.to_owned(), prefix.to_owned()));
-            assert_eq!(actual, expected, "{destination}");
+        for case in cases {
+            let actual = parse_destination(case.destination).ok();
+            let expected = case
+                .expected
+                .map(|(bucket, prefix)| (bucket.to_owned(), prefix.to_owned()));
+            assert_eq!(actual, expected, "{}", case.destination);
         }
     }
 
     #[test]
     fn compression_defaults_to_zstd_3() {
-        let cases: [(&[&str], Option<Compression>); 6] = [
-            (&[], Some(Compression::Zstd(3))),
-            (&["--zstd-level", "1"], Some(Compression::Zstd(1))),
-            (&["--gzip-level", "6"], Some(Compression::Gzip(6))),
-            (&["--gzip-level", "0"], Some(Compression::None)),
-            (&["--zstd-level", "3", "--gzip-level", "6"], None),
-            (&["--gzip-level", "10"], None),
+        struct Case {
+            args: &'static [&'static str],
+            expected: Option<Compression>,
+        }
+        let cases = [
+            Case {
+                args: &[],
+                expected: Some(Compression::Zstd(3)),
+            },
+            Case {
+                args: &["--zstd-level", "1"],
+                expected: Some(Compression::Zstd(1)),
+            },
+            Case {
+                args: &["--gzip-level", "6"],
+                expected: Some(Compression::Gzip(6)),
+            },
+            Case {
+                args: &["--gzip-level", "0"],
+                expected: Some(Compression::None),
+            },
+            Case {
+                args: &["--zstd-level", "3", "--gzip-level", "6"],
+                expected: None,
+            },
+            Case {
+                args: &["--gzip-level", "10"],
+                expected: None,
+            },
         ];
-        for (args, expected) in cases {
-            let argv = ["rucs", "dir", "gs://bucket"]
-                .into_iter()
-                .chain(args.iter().copied());
-            let actual = Cli::try_parse_from(argv).ok().map(|cli| compression(&cli));
-            assert_eq!(actual, expected, "{args:?}");
+        for case in cases {
+            let actual = parse(case.args).map(|cli| compression(&cli));
+            assert_eq!(actual, case.expected, "{:?}", case.args);
         }
     }
 
     #[test]
     fn order_defaults_to_large_seed() {
+        struct Case {
+            args: &'static [&'static str],
+            expected: Option<Order>,
+        }
         let cases = [
-            (None, Some(Order::LargeSeed)),
-            (Some("random"), Some(Order::Random)),
-            (Some("seed"), Some(Order::Seed)),
-            (Some("large-seed"), Some(Order::LargeSeed)),
-            (Some("spread"), Some(Order::Spread)),
-            (Some("sorted"), None),
+            Case {
+                args: &[],
+                expected: Some(Order::LargeSeed),
+            },
+            Case {
+                args: &["--order", "random"],
+                expected: Some(Order::Random),
+            },
+            Case {
+                args: &["--order", "seed"],
+                expected: Some(Order::Seed),
+            },
+            Case {
+                args: &["--order", "large-seed"],
+                expected: Some(Order::LargeSeed),
+            },
+            Case {
+                args: &["--order", "spread"],
+                expected: Some(Order::Spread),
+            },
+            Case {
+                args: &["--order", "sorted"],
+                expected: None,
+            },
         ];
-        for (value, expected) in cases {
-            let argv = ["rucs", "dir", "gs://bucket"]
-                .into_iter()
-                .chain(value.into_iter().flat_map(|value| ["--order", value]));
-            let actual = Cli::try_parse_from(argv).ok().map(|cli| cli.order);
-            assert_eq!(actual, expected, "{value:?}");
+        for case in cases {
+            let actual = parse(case.args).map(|cli| cli.order);
+            assert_eq!(actual, case.expected, "{:?}", case.args);
         }
     }
 
     #[test]
-    fn keep_and_dry_run_need_delete_obsolete() {
-        let cases: [(&[&str], bool); 7] = [
-            (&[], true),
-            (&["--delete-obsolete"], true),
-            (&["--delete-obsolete", "--keep", "static/"], true),
-            (
-                &[
+    fn invalid_arguments_are_rejected() {
+        struct Case {
+            args: &'static [&'static str],
+            valid: bool,
+        }
+        let cases = [
+            Case {
+                args: &[],
+                valid: true,
+            },
+            Case {
+                args: &["--delete-obsolete"],
+                valid: true,
+            },
+            Case {
+                args: &["--delete-obsolete", "--keep", "static/"],
+                valid: true,
+            },
+            Case {
+                args: &[
                     "--delete-obsolete",
                     "--keep",
                     "a",
@@ -277,39 +361,71 @@ mod tests {
                     "b",
                     "--dry-run",
                 ],
-                true,
-            ),
-            (&["--keep", "static/"], false),
-            (&["--dry-run"], false),
-            (&["--delete-obsolete", "--keep", "/"], false),
+                valid: true,
+            },
+            Case {
+                args: &["--keep", "static/"],
+                valid: false,
+            },
+            Case {
+                args: &["--dry-run"],
+                valid: false,
+            },
+            Case {
+                args: &["--delete-obsolete", "--keep", "/"],
+                valid: false,
+            },
+            Case {
+                args: &["--max-attempts", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--max-attempts", "1"],
+                valid: true,
+            },
+            Case {
+                args: &["--timeout", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--timeout", "1"],
+                valid: true,
+            },
+            Case {
+                args: &["--min-concurrency", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--min-concurrency", "1"],
+                valid: true,
+            },
+            Case {
+                args: &["--concurrency", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--max-concurrency", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--stats-interval", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--stats-interval", "1"],
+                valid: true,
+            },
+            Case {
+                args: &["--zstd-level", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--zstd-level", "3"],
+                valid: true,
+            },
         ];
-        for (args, valid) in cases {
-            let argv = ["rucs", "dir", "gs://bucket"]
-                .into_iter()
-                .chain(args.iter().copied());
-            assert_eq!(Cli::try_parse_from(argv).is_ok(), valid, "{args:?}");
-        }
-    }
-
-    #[test]
-    fn zero_attempts_and_timeout_are_rejected() {
-        let cases = [
-            ("--max-attempts", "0", false),
-            ("--max-attempts", "1", true),
-            ("--timeout", "0", false),
-            ("--timeout", "1", true),
-            ("--min-concurrency", "0", false),
-            ("--min-concurrency", "1", true),
-            ("--concurrency", "0", false),
-            ("--max-concurrency", "0", false),
-            ("--stats-interval", "0", false),
-            ("--stats-interval", "1", true),
-            ("--zstd-level", "0", false),
-            ("--zstd-level", "3", true),
-        ];
-        for (flag, value, valid) in cases {
-            let result = Cli::try_parse_from(["rucs", "dir", "gs://bucket", flag, value]);
-            assert_eq!(result.is_ok(), valid, "{flag} {value}");
+        for case in cases {
+            assert_eq!(parse(case.args).is_some(), case.valid, "{:?}", case.args);
         }
     }
 }
