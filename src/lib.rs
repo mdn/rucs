@@ -1,5 +1,6 @@
 pub mod conflicts;
 pub mod limiter;
+pub mod order;
 pub mod stats;
 
 use std::collections::HashSet;
@@ -25,6 +26,7 @@ use walkdir::WalkDir;
 
 use conflicts::Conflicts;
 use limiter::{Bounds, Limiter};
+use order::Order;
 use stats::{PhaseTimes, Stats, Summary};
 
 pub const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
@@ -82,6 +84,7 @@ pub struct Config {
     /// Send the CRC32C of each body so Cloud Storage rejects corrupted uploads.
     pub crc32c: bool,
     pub concurrency: Bounds,
+    pub order: Order,
     pub max_attempts: u32,
     pub backoff_base: Duration,
     pub timeout: Duration,
@@ -144,15 +147,17 @@ pub async fn run(config: Config) -> Result<Summary> {
     let client = build_client(&config)?;
 
     let collecting = Instant::now();
-    let mut files = collect_files(&config.source)?;
+    let files = collect_files(&config.source, config.order.needs_sizes())?;
     // Writes clustered in a narrow key range hit the bucket's rate limit; in
     // random order the same upload ran more than twice as fast, unthrottled.
-    fastrand::shuffle(&mut files);
+    let files = order::arrange(files, config.order, &mut fastrand::Rng::new(), |file| {
+        (&file.key, file.size)
+    });
     if files.is_empty() {
         bail!("no files found in {}", config.source.display());
     }
     let expected: HashSet<String> = if config.delete_obsolete.is_some() {
-        files.iter().map(|(_, key)| key.clone()).collect()
+        files.iter().map(|file| file.key.clone()).collect()
     } else {
         HashSet::new()
     };
@@ -187,7 +192,7 @@ pub async fn run(config: Config) -> Result<Summary> {
 
     let mut failures = Vec::new();
     let mut tasks = JoinSet::new();
-    for (path, key) in files {
+    for Found { path, key, .. } in files {
         // Payloads are buffered before a permit is acquired, so bound them by the current limit.
         while tasks.len() >= shared.limiter.limit() * 2 {
             collect(&mut tasks, &mut failures).await;
@@ -262,7 +267,14 @@ fn build_client(config: &Config) -> Result<Client> {
         .context("cannot build HTTP client")
 }
 
-fn collect_files(source: &Path) -> Result<Vec<(PathBuf, String)>> {
+struct Found {
+    path: PathBuf,
+    key: String,
+    /// 0 unless sizes were asked for.
+    size: u64,
+}
+
+fn collect_files(source: &Path, sizes: bool) -> Result<Vec<Found>> {
     if !source.is_dir() {
         bail!("{} is not a directory", source.display());
     }
@@ -283,7 +295,12 @@ fn collect_files(source: &Path) -> Result<Vec<(PathBuf, String)>> {
             })
             .collect::<Result<Vec<_>>>()?
             .join("/");
-        files.push((entry.into_path(), key));
+        let size = if sizes { entry.metadata()?.len() } else { 0 };
+        files.push(Found {
+            path: entry.into_path(),
+            key,
+            size,
+        });
     }
     Ok(files)
 }

@@ -16,6 +16,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
 use rucs::limiter::Bounds;
+use rucs::order::Order;
 use rucs::{Compression, Config, Deletion, Obsolete, run};
 
 const MAX_THROTTLES_PER_OBJECT: usize = 3;
@@ -221,6 +222,7 @@ fn config(source: &Path, endpoint: String) -> Config {
             min: 2,
             max: 128,
         },
+        order: Order::Random,
         max_attempts: 10,
         backoff_base: Duration::from_millis(5),
         timeout: Duration::from_secs(10),
@@ -290,6 +292,39 @@ async fn uploads_tree_with_metadata() {
     let csv = std::fs::read_to_string(&stats_file).unwrap();
     std::fs::remove_file(&stats_file).unwrap();
     assert!(csv.starts_with("elapsed_s,files,files_per_s,wire_mb_per_s,raw_mb_per_s,"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_every_file_in_every_order() {
+    let source = tempfile::tempdir().unwrap();
+    write_files(source.path(), 50);
+    for i in 0..50 {
+        let dir = source.path().join(format!("en-us/docs/page {i}"));
+        std::fs::write(dir.join("metadata.json"), "{}").unwrap();
+    }
+    let mut expected = Vec::new();
+    for i in 0..50 {
+        for name in ["index.html", "metadata.json"] {
+            expected.push(format!("deployments/1/en-us/docs/page {i}/{name}"));
+        }
+    }
+    expected.sort();
+
+    for order in [
+        Order::Random,
+        Order::Seed,
+        Order::LargeSeed,
+        Order::ShallowSeed,
+        Order::DeepSeed,
+        Order::Spread,
+    ] {
+        let bucket = Arc::new(Bucket::default());
+        let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+        config.order = order;
+        let summary = run(config).await.unwrap();
+        assert_eq!((summary.files, summary.failed), (100, 0), "{order:?}");
+        assert_eq!(bucket.keys(), expected, "{order:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

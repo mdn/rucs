@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use rucs::limiter::Bounds;
+use rucs::order::Order;
 use rucs::{Compression, Config, DEFAULT_ENDPOINT, Obsolete, run};
 
 /// Upload a directory to Cloud Storage, adapting concurrency to API backpressure.
@@ -48,6 +49,10 @@ struct Cli {
     /// Upper bound for the adaptive concurrency limit.
     #[arg(long, default_value_t = 2048)]
     max_concurrency: usize,
+
+    /// Upload sequence: `*seed` write one file per folder first, `spread` spaces the files of a folder evenly.
+    #[arg(long, value_enum, default_value_t)]
+    order: Order,
 
     /// Attempts per object before giving up.
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
@@ -164,6 +169,7 @@ async fn main_inner() -> Result<()> {
             min: cli.min_concurrency,
             max: cli.max_concurrency,
         },
+        order: cli.order,
         max_attempts: cli.max_attempts,
         backoff_base: Duration::from_millis(500),
         timeout: Duration::from_secs(cli.timeout),
@@ -229,6 +235,27 @@ mod tests {
                 .chain(args.iter().copied());
             let actual = Cli::try_parse_from(argv).ok().map(|cli| compression(&cli));
             assert_eq!(actual, expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn order_defaults_to_random() {
+        let cases = [
+            (None, Some(Order::Random)),
+            (Some("random"), Some(Order::Random)),
+            (Some("seed"), Some(Order::Seed)),
+            (Some("large-seed"), Some(Order::LargeSeed)),
+            (Some("shallow-seed"), Some(Order::ShallowSeed)),
+            (Some("deep-seed"), Some(Order::DeepSeed)),
+            (Some("spread"), Some(Order::Spread)),
+            (Some("sorted"), None),
+        ];
+        for (value, expected) in cases {
+            let argv = ["rucs", "dir", "gs://bucket"]
+                .into_iter()
+                .chain(value.into_iter().flat_map(|value| ["--order", value]));
+            let actual = Cli::try_parse_from(argv).ok().map(|cli| cli.order);
+            assert_eq!(actual, expected, "{value:?}");
         }
     }
 
