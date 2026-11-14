@@ -7,7 +7,7 @@ Rust Cloud Storage uploader: uploads a directory to Google Cloud Storage and ada
 - With `--order seed|large-seed|small-seed|shallow-seed|deep-seed|spread`, keeps the files of one folder apart, to avoid `409 FolderAlreadyExists` from concurrent writes into a new folder (experimental; the default is `random`).
 - Reads and compresses files on all CPU cores (zstd level 3 by default, `--gzip-level` for gzip), skipping already-compressed formats.
 - Sends the CRC32C of each stored body (`x-goog-hash`), so Cloud Storage rejects corrupted uploads; `--no-crc32c` disables it.
-- Grows concurrency after an error-free window, cuts it to 3/4 (at most once per 3 s) on 408/409/412/429/5xx responses, timeouts, and connection resets.
+- Grows concurrency after an error-free window, cuts it to 3/4 (at most once per 3 s) on 408/409/412/429/5xx responses, timeouts, and connection resets. With `--no-cut-on-conflict`, `409 FolderAlreadyExists` (a lost race to create the same parent folder) is retried without a cut.
 - Retries each object with jittered exponential backoff, honouring `Retry-After`, and aborts on 401/403/404.
 - With `--delete-obsolete`, deletes the objects under the destination prefix that were not uploaded, but only after every upload succeeded (see below).
 - Reports files/s and MB/s every few seconds, optionally as CSV via `--stats-file`.

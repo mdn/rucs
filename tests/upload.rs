@@ -43,6 +43,8 @@ struct Bucket {
     reject_all_with: Option<StatusCode>,
     /// Answers each object's first request with `429` and `Retry-After: 0`.
     retry_after_zero_once: bool,
+    /// Answers each object's first request with this status.
+    fail_once_with: Option<StatusCode>,
     next_generation: AtomicU64,
     /// Objects per listing page, to exercise pagination.
     list_page_size: Option<usize>,
@@ -93,6 +95,14 @@ async fn put_object(
         if *count == 0 {
             *count += 1;
             return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")]).into_response();
+        }
+    }
+    if let Some(status) = bucket.fail_once_with {
+        let mut throttled = bucket.throttled.lock().unwrap();
+        let count = throttled.entry(key.clone()).or_default();
+        if *count == 0 {
+            *count += 1;
+            return status.into_response();
         }
     }
     let in_flight = bucket.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -223,6 +233,7 @@ fn config(source: &Path, endpoint: String) -> Config {
             max: 128,
         },
         order: Order::Random,
+        cut_on_conflict: true,
         max_attempts: 10,
         backoff_base: Duration::from_millis(5),
         timeout: Duration::from_secs(10),
@@ -478,6 +489,61 @@ async fn retries_after_zero_retry_after() {
 
     assert_eq!(summary.files, 20);
     assert_eq!(summary.retry_causes.get("429"), Some(&20));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cuts_concurrency_only_on_backpressure() {
+    struct Case {
+        status: StatusCode,
+        cut_on_conflict: bool,
+        cuts: bool,
+    }
+    let cases = [
+        Case {
+            status: StatusCode::CONFLICT,
+            cut_on_conflict: true,
+            cuts: true,
+        },
+        Case {
+            status: StatusCode::CONFLICT,
+            cut_on_conflict: false,
+            cuts: false,
+        },
+        Case {
+            status: StatusCode::PRECONDITION_FAILED,
+            cut_on_conflict: false,
+            cuts: true,
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_files(source.path(), 20);
+
+        let bucket = Arc::new(Bucket {
+            fail_once_with: Some(case.status),
+            ..Default::default()
+        });
+        let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+        config.cut_on_conflict = case.cut_on_conflict;
+        let summary = run(config).await.unwrap();
+
+        let cause = format!(
+            "{} (cut on conflict: {})",
+            case.status, case.cut_on_conflict
+        );
+        let code = case.status.as_u16().to_string();
+        assert_eq!(summary.files, 20, "{cause}");
+        assert_eq!(summary.retries, 20, "{cause}");
+        assert!(
+            summary
+                .retry_causes
+                .keys()
+                .all(|key| key.starts_with(&code)),
+            "{cause}: {:?}",
+            summary.retry_causes
+        );
+        assert_eq!(summary.limit_decreases > 0, case.cuts, "{cause}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

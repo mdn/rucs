@@ -85,6 +85,8 @@ pub struct Config {
     pub crc32c: bool,
     pub concurrency: Bounds,
     pub order: Order,
+    /// Whether `409 FolderAlreadyExists`, a lost race to create a parent folder, cuts concurrency.
+    pub cut_on_conflict: bool,
     pub max_attempts: u32,
     pub backoff_base: Duration,
     pub timeout: Duration,
@@ -439,10 +441,13 @@ async fn send(
                 reason,
                 after,
             } => {
-                if cause == "409" && op == Op::Put {
+                let conflict = cause == "409" && op == Op::Put;
+                if conflict {
                     cause = format!("409 next to {}", shared.conflicts.neighbour(key));
                 }
-                shared.limiter.on_backpressure(generation);
+                if !conflict || config.cut_on_conflict {
+                    shared.limiter.on_backpressure(generation);
+                }
                 if attempt + 1 < config.max_attempts && shared.stats.retried(&cause) {
                     eprintln!("first retry caused by {cause}: {reason}");
                 }
