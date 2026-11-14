@@ -233,7 +233,6 @@ fn config(source: &Path, endpoint: String) -> Config {
             max: 128,
         },
         order: Order::Random,
-        cut_on_conflict: true,
         max_attempts: 10,
         backoff_base: Duration::from_millis(5),
         timeout: Duration::from_secs(10),
@@ -487,23 +486,15 @@ async fn retries_after_zero_retry_after() {
 async fn cuts_concurrency_only_on_backpressure() {
     struct Case {
         status: StatusCode,
-        cut_on_conflict: bool,
         cuts: bool,
     }
     let cases = [
         Case {
             status: StatusCode::CONFLICT,
-            cut_on_conflict: true,
-            cuts: true,
-        },
-        Case {
-            status: StatusCode::CONFLICT,
-            cut_on_conflict: false,
             cuts: false,
         },
         Case {
             status: StatusCode::PRECONDITION_FAILED,
-            cut_on_conflict: false,
             cuts: true,
         },
     ];
@@ -515,22 +506,18 @@ async fn cuts_concurrency_only_on_backpressure() {
             fail_once_with: Some(case.status),
             ..Default::default()
         });
-        let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
-        config.cut_on_conflict = case.cut_on_conflict;
-        let summary = run(config).await.unwrap();
+        let summary = run(config(source.path(), serve(Arc::clone(&bucket)).await))
+            .await
+            .unwrap();
 
-        let cause = format!(
-            "{} (cut on conflict: {})",
-            case.status, case.cut_on_conflict
-        );
-        let code = case.status.as_u16().to_string();
+        let cause = case.status.as_u16().to_string();
         assert_eq!(summary.files, 20, "{cause}");
         assert_eq!(summary.retries, 20, "{cause}");
         assert!(
             summary
                 .retry_causes
                 .keys()
-                .all(|key| key.starts_with(&code)),
+                .all(|key| key.starts_with(&cause)),
             "{cause}: {:?}",
             summary.retry_causes
         );

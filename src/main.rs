@@ -54,10 +54,6 @@ struct Cli {
     #[arg(long, value_enum, default_value_t)]
     order: Order,
 
-    /// Retry `409 FolderAlreadyExists` without cutting concurrency: it is a lost race to create a folder, not overload.
-    #[arg(long)]
-    no_cut_on_conflict: bool,
-
     /// Attempts per object before giving up.
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
     max_attempts: u32,
@@ -174,7 +170,6 @@ async fn main_inner() -> Result<()> {
             max: cli.max_concurrency,
         },
         order: cli.order,
-        cut_on_conflict: !cli.no_cut_on_conflict,
         max_attempts: cli.max_attempts,
         backoff_base: Duration::from_millis(500),
         timeout: Duration::from_secs(cli.timeout),
