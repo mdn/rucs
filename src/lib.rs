@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -25,7 +25,7 @@ use walkdir::WalkDir;
 
 use conflicts::Conflicts;
 use limiter::{Bounds, Limiter};
-use stats::{Stats, Summary};
+use stats::{PhaseTimes, Stats, Summary};
 
 pub const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
 
@@ -143,6 +143,7 @@ pub async fn run(config: Config) -> Result<Summary> {
         .with_context(|| format!("invalid endpoint {}", config.endpoint))?;
     let client = build_client(&config)?;
 
+    let collecting = Instant::now();
     let mut files = collect_files(&config.source)?;
     // Writes clustered in a narrow key range hit the bucket's rate limit; in
     // random order the same upload ran more than twice as fast, unthrottled.
@@ -155,6 +156,7 @@ pub async fn run(config: Config) -> Result<Summary> {
     } else {
         HashSet::new()
     };
+    let collected_in = collecting.elapsed();
 
     let csv = config
         .stats_file
@@ -208,6 +210,7 @@ pub async fn run(config: Config) -> Result<Summary> {
 
     let _ = stop.send(());
     let mut summary = reporter.await?;
+    summary.phases.collect = collected_in;
 
     if !failures.is_empty() {
         let shown = failures
@@ -223,7 +226,8 @@ pub async fn run(config: Config) -> Result<Summary> {
         );
     }
     if let Some(obsolete) = &shared.config.delete_obsolete {
-        summary.deletion = Some(delete_obsolete(&shared, obsolete, &expected).await?);
+        summary.deletion =
+            Some(delete_obsolete(&shared, obsolete, &expected, &mut summary.phases).await?);
     }
     Ok(summary)
 }
@@ -517,6 +521,7 @@ async fn delete_obsolete(
     shared: &Arc<Shared>,
     options: &Obsolete,
     expected: &HashSet<String>,
+    times: &mut PhaseTimes,
 ) -> Result<Deletion> {
     let prefix = format!("{}/", shared.config.prefix);
     let keep: Vec<&str> = options
@@ -526,8 +531,10 @@ async fn delete_obsolete(
         .filter(|kept| !kept.is_empty())
         .collect();
 
-    let mut obsolete: Vec<Listed> = list_objects(shared, &prefix)
-        .await?
+    let listing = Instant::now();
+    let listed = list_objects(shared, &prefix).await?;
+    times.list = listing.elapsed();
+    let mut obsolete: Vec<Listed> = listed
         .into_iter()
         .filter(|object| {
             // Folder placeholders hold no content.
@@ -560,6 +567,7 @@ async fn delete_obsolete(
         return Ok(deletion);
     }
 
+    let deleting = Instant::now();
     let mut failures = Vec::new();
     let mut tasks = JoinSet::new();
     for object in obsolete {
@@ -579,6 +587,7 @@ async fn delete_obsolete(
     while !tasks.is_empty() {
         reap(&mut tasks, &mut deletion, &mut failures).await;
     }
+    times.delete = deleting.elapsed();
 
     if !failures.is_empty() {
         let shown = failures
