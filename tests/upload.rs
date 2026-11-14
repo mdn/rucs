@@ -321,15 +321,7 @@ async fn uploads_every_file_in_every_order() {
     }
     expected.sort();
 
-    for order in [
-        Order::Random,
-        Order::Seed,
-        Order::LargeSeed,
-        Order::SmallSeed,
-        Order::ShallowSeed,
-        Order::DeepSeed,
-        Order::Spread,
-    ] {
+    for order in [Order::Random, Order::Seed, Order::LargeSeed, Order::Spread] {
         let bucket = Arc::new(Bucket::default());
         let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
         config.order = order;

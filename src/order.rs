@@ -1,4 +1,3 @@
-use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use fastrand::Rng;
@@ -11,25 +10,19 @@ use fastrand::Rng;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Order {
     /// Uniformly random.
-    #[default]
     Random,
     /// One random file per folder first, then the rest, each part in random order.
     Seed,
-    /// Like `seed`, starting with the largest file of each folder.
+    /// Like `seed`, starting with the largest file of each folder: the fastest order measured.
+    #[default]
     LargeSeed,
-    /// Like `seed`, starting with the smallest file of each folder.
-    SmallSeed,
-    /// Like `seed`, starting with the shallowest folders so every parent exists first.
-    ShallowSeed,
-    /// Like `seed`, starting with the deepest folders so they create their ancestors.
-    DeepSeed,
     /// The files of each folder evenly spaced over the whole sequence.
     Spread,
 }
 
 impl Order {
     pub fn needs_sizes(self) -> bool {
-        matches!(self, Order::LargeSeed | Order::SmallSeed)
+        self == Order::LargeSeed
     }
 }
 
@@ -65,16 +58,12 @@ pub fn arrange<T>(
         if order == Order::Spread {
             spread(&folders, rng)
         } else {
-            if order.needs_sizes() {
+            if order == Order::LargeSeed {
                 for members in &mut folders {
-                    let size = |at: &usize| describe(&items[members[*at]]).1;
-                    let positions = 0..members.len();
-                    let first = if order == Order::LargeSeed {
-                        positions.max_by_key(size)
-                    } else {
-                        positions.min_by_key(size)
-                    };
-                    members.swap(0, first.unwrap_or(0));
+                    let largest = (0..members.len())
+                        .max_by_key(|&at| describe(&items[members[at]]).1)
+                        .unwrap_or(0);
+                    members.swap(0, largest);
                 }
             }
             let mut seeds: Vec<usize> = folders.iter().map(|members| members[0]).collect();
@@ -84,12 +73,6 @@ pub fn arrange<T>(
                 .collect();
             rng.shuffle(&mut seeds);
             rng.shuffle(&mut rest);
-            let depth = |at: &usize| describe(&items[*at]).0.matches('/').count();
-            match order {
-                Order::ShallowSeed => seeds.sort_by_key(depth),
-                Order::DeepSeed => seeds.sort_by_key(|at| Reverse(depth(at))),
-                _ => {}
-            }
             seeds.extend(rest);
             seeds
         }
@@ -122,15 +105,7 @@ fn spread(folders: &[Vec<usize>], rng: &mut Rng) -> Vec<usize> {
 mod tests {
     use super::*;
 
-    const ORDERS: [Order; 7] = [
-        Order::Random,
-        Order::Seed,
-        Order::LargeSeed,
-        Order::SmallSeed,
-        Order::ShallowSeed,
-        Order::DeepSeed,
-        Order::Spread,
-    ];
+    const ORDERS: [Order; 4] = [Order::Random, Order::Seed, Order::LargeSeed, Order::Spread];
     const FOLDERS: usize = 60;
     const NAMES: [(&str, u64); 4] = [
         ("contributors.txt", 1),
@@ -167,10 +142,6 @@ mod tests {
         })
     }
 
-    fn depth(key: &str) -> usize {
-        key.matches('/').count()
-    }
-
     #[test]
     fn every_order_keeps_each_file_once_and_is_reproducible() {
         let mut expected = tree();
@@ -188,13 +159,7 @@ mod tests {
 
     #[test]
     fn seed_orders_start_with_one_file_per_folder() {
-        for order in [
-            Order::Seed,
-            Order::LargeSeed,
-            Order::SmallSeed,
-            Order::ShallowSeed,
-            Order::DeepSeed,
-        ] {
+        for order in [Order::Seed, Order::LargeSeed] {
             let files = arranged(order, 1);
             let mut seeded: Vec<&str> = files[..FOLDERS]
                 .iter()
@@ -219,44 +184,10 @@ mod tests {
     }
 
     #[test]
-    fn sized_seeds_start_with_the_largest_or_smallest_files() {
-        let cases = [
-            (Order::LargeSeed, "/index.html"),
-            (Order::SmallSeed, "/contributors.txt"),
-        ];
-        for (order, name) in cases {
-            let files = arranged(order, 1);
-            let seeds = &files[..FOLDERS];
-            assert!(
-                seeds.iter().all(|(key, _)| key.ends_with(name)),
-                "{order:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn shallow_seed_creates_ancestors_before_descendants() {
-        let files = arranged(Order::ShallowSeed, 1);
-        let depths: Vec<usize> = files[..FOLDERS].iter().map(|(key, _)| depth(key)).collect();
-        assert!(depths.is_sorted(), "{depths:?}");
-        assert_eq!((depths[0], depths[FOLDERS - 1]), (1, 3));
-        // The seed pass is shuffled inside a depth level, not sorted by key.
-        let deepest: Vec<&str> = files[FOLDERS - 10..FOLDERS]
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
-        assert!(!deepest.is_sorted(), "{deepest:?}");
-    }
-
-    #[test]
-    fn deep_seed_creates_descendants_before_ancestors() {
-        let files = arranged(Order::DeepSeed, 1);
-        let depths: Vec<usize> = files[..FOLDERS].iter().map(|(key, _)| depth(key)).collect();
-        assert!(depths.is_sorted_by(|a, b| a >= b), "{depths:?}");
-        assert_eq!((depths[0], depths[FOLDERS - 1]), (3, 1));
-        // The seed pass is shuffled inside a depth level, not sorted by key.
-        let deepest: Vec<&str> = files[..10].iter().map(|(key, _)| key.as_str()).collect();
-        assert!(!deepest.is_sorted(), "{deepest:?}");
+    fn large_seed_starts_with_the_largest_files() {
+        let files = arranged(Order::LargeSeed, 1);
+        let seeds = &files[..FOLDERS];
+        assert!(seeds.iter().all(|(key, _)| key.ends_with("/index.html")));
     }
 
     #[test]
