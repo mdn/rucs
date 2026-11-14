@@ -5,6 +5,9 @@ rules:
         # Shared MDN workflows are consumed from their default branch.
         "mdn/workflows/*": ref-pin
         "*": hash-pin
+  dependabot-cooldown:
+    config:
+      days: 3
   dangerous-triggers:
     ignore:
       # Only calls the shared workflow, without checking out the pull request.
