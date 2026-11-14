@@ -245,6 +245,7 @@ mod tests {
             (Some("random"), Some(Order::Random)),
             (Some("seed"), Some(Order::Seed)),
             (Some("large-seed"), Some(Order::LargeSeed)),
+            (Some("small-seed"), Some(Order::SmallSeed)),
             (Some("shallow-seed"), Some(Order::ShallowSeed)),
             (Some("deep-seed"), Some(Order::DeepSeed)),
             (Some("spread"), Some(Order::Spread)),

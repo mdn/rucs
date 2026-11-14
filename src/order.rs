@@ -17,6 +17,8 @@ pub enum Order {
     Seed,
     /// Like `seed`, starting with the largest file of each folder.
     LargeSeed,
+    /// Like `seed`, starting with the smallest file of each folder.
+    SmallSeed,
     /// Like `seed`, starting with the shallowest folders so every parent exists first.
     ShallowSeed,
     /// Like `seed`, starting with the deepest folders so they create their ancestors.
@@ -27,7 +29,7 @@ pub enum Order {
 
 impl Order {
     pub fn needs_sizes(self) -> bool {
-        self == Order::LargeSeed
+        matches!(self, Order::LargeSeed | Order::SmallSeed)
     }
 }
 
@@ -63,12 +65,16 @@ pub fn arrange<T>(
         if order == Order::Spread {
             spread(&folders, rng)
         } else {
-            if order == Order::LargeSeed {
+            if order.needs_sizes() {
                 for members in &mut folders {
-                    let largest = (0..members.len())
-                        .max_by_key(|&at| describe(&items[members[at]]).1)
-                        .unwrap_or(0);
-                    members.swap(0, largest);
+                    let size = |at: &usize| describe(&items[members[*at]]).1;
+                    let positions = 0..members.len();
+                    let first = if order == Order::LargeSeed {
+                        positions.max_by_key(size)
+                    } else {
+                        positions.min_by_key(size)
+                    };
+                    members.swap(0, first.unwrap_or(0));
                 }
             }
             let mut seeds: Vec<usize> = folders.iter().map(|members| members[0]).collect();
@@ -116,10 +122,11 @@ fn spread(folders: &[Vec<usize>], rng: &mut Rng) -> Vec<usize> {
 mod tests {
     use super::*;
 
-    const ORDERS: [Order; 6] = [
+    const ORDERS: [Order; 7] = [
         Order::Random,
         Order::Seed,
         Order::LargeSeed,
+        Order::SmallSeed,
         Order::ShallowSeed,
         Order::DeepSeed,
         Order::Spread,
@@ -184,6 +191,7 @@ mod tests {
         for order in [
             Order::Seed,
             Order::LargeSeed,
+            Order::SmallSeed,
             Order::ShallowSeed,
             Order::DeepSeed,
         ] {
@@ -211,13 +219,19 @@ mod tests {
     }
 
     #[test]
-    fn large_seed_starts_with_the_largest_files() {
-        let files = arranged(Order::LargeSeed, 1);
-        assert!(
-            files[..FOLDERS]
-                .iter()
-                .all(|(key, _)| key.ends_with("/index.html"))
-        );
+    fn sized_seeds_start_with_the_largest_or_smallest_files() {
+        let cases = [
+            (Order::LargeSeed, "/index.html"),
+            (Order::SmallSeed, "/contributors.txt"),
+        ];
+        for (order, name) in cases {
+            let files = arranged(order, 1);
+            let seeds = &files[..FOLDERS];
+            assert!(
+                seeds.iter().all(|(key, _)| key.ends_with(name)),
+                "{order:?}"
+            );
+        }
     }
 
     #[test]

@@ -314,6 +314,7 @@ async fn uploads_every_file_in_every_order() {
         Order::Random,
         Order::Seed,
         Order::LargeSeed,
+        Order::SmallSeed,
         Order::ShallowSeed,
         Order::DeepSeed,
         Order::Spread,
