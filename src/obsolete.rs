@@ -4,13 +4,13 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use tokio::task::JoinSet;
 
 use crate::MAX_REPORTED_FAILURES;
 use crate::config::Obsolete;
-use crate::request::{Op, Sent, Shared, object_url, send};
+use crate::request::{Op, Shared, object_url, send};
 use crate::stats::PhaseTimes;
 
 const LIST_PAGE_SIZE: usize = 1000;
@@ -69,13 +69,10 @@ async fn list_objects(shared: &Shared, prefix: &str) -> Result<Vec<Listed>> {
             }
         }
         let request = || shared.request(Method::GET, url.clone());
-        let Sent::Done(body) = send(shared, Op::List, prefix, request)
+        let listed = send(shared, Op::List, prefix, request)
             .await
-            .context("cannot list objects")?
-        else {
-            unreachable!("listing sends no precondition");
-        };
-        let page: Listing = serde_json::from_slice(&body).context("cannot parse listing")?;
+            .context("cannot list objects")?;
+        let page: Listing = serde_json::from_slice(&listed.body).context("cannot parse listing")?;
         objects.extend(page.items);
         page_token = page.next_page_token;
         if page_token.is_none() {
@@ -84,16 +81,27 @@ async fn list_objects(shared: &Shared, prefix: &str) -> Result<Vec<Listed>> {
     }
 }
 
-async fn delete_object(shared: &Shared, name: &str, generation: &str) -> Result<Sent> {
+enum Deleted {
+    /// Deleted now, or already gone.
+    Gone,
+    /// Replaced after listing, so left alone.
+    Changed,
+}
+
+async fn delete_object(shared: &Shared, name: &str, generation: &str) -> Result<Deleted> {
     let config = &shared.config;
     let url = object_url(&shared.base_url, &config.bucket, "", name)?;
-    send(shared, Op::Delete, name, || {
+    let accepted = send(shared, Op::Delete, name, || {
         shared
             .request(Method::DELETE, url.clone())
             // A replacement after listing must survive.
             .header("x-goog-if-generation-match", generation)
     })
-    .await
+    .await?;
+    Ok(match accepted.status {
+        StatusCode::PRECONDITION_FAILED => Deleted::Changed,
+        _ => Deleted::Gone,
+    })
 }
 
 /// Deletes the objects under the destination that `expected` (the uploaded keys) and `options.keep` do not cover.
@@ -186,13 +194,13 @@ pub(crate) async fn delete_obsolete(
 }
 
 async fn reap(
-    tasks: &mut JoinSet<Result<Sent>>,
+    tasks: &mut JoinSet<Result<Deleted>>,
     deletion: &mut Deletion,
     failures: &mut Vec<anyhow::Error>,
 ) {
     match tasks.join_next().await {
-        Some(Ok(Ok(Sent::Done(_)))) => deletion.deleted += 1,
-        Some(Ok(Ok(Sent::Changed))) => deletion.changed += 1,
+        Some(Ok(Ok(Deleted::Gone))) => deletion.deleted += 1,
+        Some(Ok(Ok(Deleted::Changed))) => deletion.changed += 1,
         Some(Ok(Err(error))) => failures.push(error),
         Some(Err(error)) => failures.push(anyhow!(error)),
         None => {}

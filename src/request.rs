@@ -1,15 +1,16 @@
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
-use reqwest::header::RETRY_AFTER;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
-use crate::conflicts::Conflicts;
+use crate::conflicts::{Conflicts, Neighbour};
 use crate::limiter::Limiter;
 use crate::stats::Stats;
 
@@ -34,20 +35,46 @@ impl Shared {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
     Put,
     List,
     Delete,
 }
 
+/// A response that settles the request.
+pub(crate) struct Accepted {
+    pub(crate) status: StatusCode,
+    pub(crate) body: Bytes,
+}
+
+/// Why a request is retried, as counted in the retry statistics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    Timeout,
+    Connect,
+    Transport,
+    Status(StatusCode),
+    /// A `409` on a write, with whoever else was recently writing nearby.
+    Conflict(Neighbour),
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cause::Timeout => f.write_str("timeout"),
+            Cause::Connect => f.write_str("connect"),
+            Cause::Transport => f.write_str("transport"),
+            Cause::Status(status) => write!(f, "{}", status.as_u16()),
+            Cause::Conflict(neighbour) => write!(f, "409 next to {neighbour}"),
+        }
+    }
+}
+
 enum Outcome {
-    Done(Bytes),
-    /// A delete whose generation precondition failed: the object was replaced after listing.
-    Changed,
+    Accepted(Accepted),
     Retry {
-        /// Status code or kind of transport error, for the retry statistics.
-        cause: String,
+        cause: Cause,
         reason: String,
         after: Option<Duration>,
     },
@@ -55,6 +82,14 @@ enum Outcome {
         reason: String,
         abort: bool,
     },
+}
+
+/// What a status code means for `op`, before the body is read.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Accept,
+    Retry,
+    Fatal { abort: bool },
 }
 
 pub(crate) fn object_url(base: &Url, bucket: &str, prefix: &str, key: &str) -> Result<Url> {
@@ -68,18 +103,13 @@ pub(crate) fn object_url(base: &Url, bucket: &str, prefix: &str, key: &str) -> R
     Ok(url)
 }
 
-pub(crate) enum Sent {
-    Done(Bytes),
-    Changed,
-}
-
 /// Sends the request built by `build` until it is accepted, with the shared limiter and backoff.
 pub(crate) async fn send(
     shared: &Shared,
     op: Op,
     key: &str,
     build: impl Fn() -> RequestBuilder,
-) -> Result<Sent> {
+) -> Result<Accepted> {
     let config = &shared.config;
     let mut last_reason = String::new();
     for attempt in 0..config.max_attempts {
@@ -97,13 +127,9 @@ pub(crate) async fn send(
             )
         };
         match outcome {
-            Outcome::Done(body) => {
+            Outcome::Accepted(accepted) => {
                 shared.limiter.on_success();
-                return Ok(Sent::Done(body));
-            }
-            Outcome::Changed => {
-                shared.limiter.on_success();
-                return Ok(Sent::Changed);
+                return Ok(accepted);
             }
             Outcome::Fatal { reason, abort } => {
                 if abort {
@@ -112,27 +138,27 @@ pub(crate) async fn send(
                 bail!(reason);
             }
             Outcome::Retry {
-                mut cause,
+                cause,
                 reason,
                 after,
             } => {
-                let conflict = cause == "409" && op == Op::Put;
-                if conflict {
-                    cause = format!("409 next to {}", shared.conflicts.neighbour(key));
-                }
                 // Losing a race to create the parent folder is not overload.
-                if !conflict {
+                let cause = if op == Op::Put && cause == Cause::Status(StatusCode::CONFLICT) {
+                    Cause::Conflict(shared.conflicts.neighbour(key))
+                } else {
                     shared.limiter.on_backpressure(generation);
-                }
-                if attempt + 1 < config.max_attempts && shared.stats.retried(&cause) {
-                    eprintln!("first retry caused by {cause}: {reason}");
-                }
+                    cause
+                };
                 last_reason = reason;
-                if attempt + 1 < config.max_attempts {
-                    let delay = backoff(config, attempt);
-                    // A `Retry-After: 0` must not defeat the backoff.
-                    tokio::time::sleep(after.map_or(delay, |after| after.max(delay))).await;
+                if attempt + 1 == config.max_attempts {
+                    break;
                 }
+                if shared.stats.retried(&cause.to_string()) {
+                    eprintln!("first retry caused by {cause}: {last_reason}");
+                }
+                let delay = backoff(config, attempt);
+                // A `Retry-After: 0` must not defeat the backoff.
+                tokio::time::sleep(after.map_or(delay, |after| after.max(delay))).await;
             }
         }
     }
@@ -145,78 +171,79 @@ pub(crate) async fn send(
 async fn classify(response: reqwest::Result<reqwest::Response>, op: Op) -> Outcome {
     let response = match response {
         Ok(response) => response,
-        // Timeouts and resets are how an overloaded endpoint usually shows up.
-        Err(error) => {
-            if error.is_builder() {
-                return Outcome::Fatal {
-                    reason: error_chain(&error),
-                    abort: true,
-                };
-            }
-            let cause = if error.is_timeout() {
-                "timeout"
-            } else if error.is_connect() {
-                "connect"
-            } else {
-                "transport"
-            };
-            return Outcome::Retry {
-                cause: cause.to_owned(),
-                reason: error_chain(&error),
-                after: None,
-            };
-        }
+        Err(error) => return classify_error(&error),
     };
     let status = response.status();
-    if status.is_success() {
-        return match response.bytes().await {
-            Ok(body) => Outcome::Done(body),
-            Err(error) => Outcome::Retry {
-                cause: "transport".to_owned(),
-                reason: error_chain(&error),
-                after: None,
-            },
+    match verdict(status, op) {
+        Verdict::Accept => match response.bytes().await {
+            Ok(body) => Outcome::Accepted(Accepted { status, body }),
+            Err(error) => classify_error(&error),
+        },
+        Verdict::Retry => Outcome::Retry {
+            cause: Cause::Status(status),
+            after: retry_after(response.headers()),
+            reason: reason(response).await,
+        },
+        Verdict::Fatal { abort } => Outcome::Fatal {
+            reason: reason(response).await,
+            abort,
+        },
+    }
+}
+
+fn classify_error(error: &reqwest::Error) -> Outcome {
+    if error.is_builder() {
+        return Outcome::Fatal {
+            reason: error_chain(error),
+            abort: true,
         };
     }
-    let after = response
-        .headers()
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok())
-        .map(|seconds: u64| Duration::from_secs(seconds).min(MAX_BACKOFF));
-    let body = response.text().await.unwrap_or_default();
-    let reason = format!("{status}: {}", body.chars().take(300).collect::<String>());
+    // Timeouts and resets are how an overloaded endpoint usually shows up.
+    let cause = if error.is_timeout() {
+        Cause::Timeout
+    } else if error.is_connect() {
+        Cause::Connect
+    } else {
+        Cause::Transport
+    };
+    Outcome::Retry {
+        cause,
+        reason: error_chain(error),
+        after: None,
+    }
+}
+
+fn verdict(status: StatusCode, op: Op) -> Verdict {
     match status {
-        // Already gone, which is what a delete wants.
-        StatusCode::NOT_FOUND if op == Op::Delete => Outcome::Done(Bytes::new()),
-        StatusCode::PRECONDITION_FAILED if op == Op::Delete => Outcome::Changed,
+        status if status.is_success() => Verdict::Accept,
+        // A delete wants the object gone, and leaves one alone that was replaced after listing.
+        StatusCode::NOT_FOUND | StatusCode::PRECONDITION_FAILED if op == Op::Delete => {
+            Verdict::Accept
+        }
         // Under load, Cloud Storage answers 412 although no precondition is sent, and
         // 409 FolderAlreadyExists when concurrent writes create the same parent folder.
         StatusCode::REQUEST_TIMEOUT
         | StatusCode::TOO_MANY_REQUESTS
         | StatusCode::PRECONDITION_FAILED
-        | StatusCode::CONFLICT => Outcome::Retry {
-            cause: status.as_u16().to_string(),
-            reason,
-            after,
-        },
-        status if status.is_server_error() => Outcome::Retry {
-            cause: status.as_u16().to_string(),
-            reason,
-            after,
-        },
+        | StatusCode::CONFLICT => Verdict::Retry,
+        status if status.is_server_error() => Verdict::Retry,
         // A 404 on an object PUT or a listing means the bucket does not exist.
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
-            Outcome::Fatal {
-                reason,
-                abort: true,
-            }
+            Verdict::Fatal { abort: true }
         }
-        _ => Outcome::Fatal {
-            reason,
-            abort: false,
-        },
+        _ => Verdict::Fatal { abort: false },
     }
+}
+
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let seconds: u64 = headers.get(RETRY_AFTER)?.to_str().ok()?.parse().ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_BACKOFF))
+}
+
+async fn reason(response: reqwest::Response) -> String {
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    format!("{status}: {}", body.chars().take(300).collect::<String>())
 }
 
 /// reqwest's `Display` omits the underlying cause, which is the informative part.
@@ -243,6 +270,88 @@ fn backoff(config: &Config, attempt: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verdict_depends_on_status_and_operation() {
+        struct Case {
+            status: StatusCode,
+            op: Op,
+            expected: Verdict,
+        }
+        let cases = [
+            Case {
+                status: StatusCode::OK,
+                op: Op::Put,
+                expected: Verdict::Accept,
+            },
+            Case {
+                status: StatusCode::NO_CONTENT,
+                op: Op::Delete,
+                expected: Verdict::Accept,
+            },
+            Case {
+                status: StatusCode::NOT_FOUND,
+                op: Op::Delete,
+                expected: Verdict::Accept,
+            },
+            Case {
+                status: StatusCode::PRECONDITION_FAILED,
+                op: Op::Delete,
+                expected: Verdict::Accept,
+            },
+            Case {
+                status: StatusCode::PRECONDITION_FAILED,
+                op: Op::Put,
+                expected: Verdict::Retry,
+            },
+            Case {
+                status: StatusCode::CONFLICT,
+                op: Op::Put,
+                expected: Verdict::Retry,
+            },
+            Case {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                op: Op::List,
+                expected: Verdict::Retry,
+            },
+            Case {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                op: Op::Delete,
+                expected: Verdict::Retry,
+            },
+            Case {
+                status: StatusCode::NOT_FOUND,
+                op: Op::Put,
+                expected: Verdict::Fatal { abort: true },
+            },
+            Case {
+                status: StatusCode::FORBIDDEN,
+                op: Op::List,
+                expected: Verdict::Fatal { abort: true },
+            },
+            Case {
+                status: StatusCode::BAD_REQUEST,
+                op: Op::Put,
+                expected: Verdict::Fatal { abort: false },
+            },
+        ];
+        for case in cases {
+            let actual = verdict(case.status, case.op);
+            assert_eq!(actual, case.expected, "{} on {:?}", case.status, case.op);
+        }
+    }
+
+    #[test]
+    fn cause_is_displayed_as_in_the_statistics() {
+        let cases = [
+            (Cause::Timeout, "timeout"),
+            (Cause::Status(StatusCode::TOO_MANY_REQUESTS), "429"),
+            (Cause::Conflict(Neighbour::Sibling), "409 next to sibling"),
+        ];
+        for (cause, expected) in cases {
+            assert_eq!(cause.to_string(), expected);
+        }
+    }
 
     #[test]
     fn object_url_encodes_segments() {
