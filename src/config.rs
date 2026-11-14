@@ -7,10 +7,8 @@ use reqwest::header::HeaderValue;
 use crate::limiter::Bounds;
 use crate::order::Order;
 
-#[doc(hidden)]
 pub const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
 
-#[doc(hidden)]
 /// `Content-Encoding` to store compressible files with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compression {
@@ -21,7 +19,6 @@ pub enum Compression {
     Zstd(i32),
 }
 
-#[doc(hidden)]
 /// Deletes objects under the destination prefix that the upload did not write.
 #[derive(Clone, Debug, Default)]
 pub struct Obsolete {
@@ -32,7 +29,6 @@ pub struct Obsolete {
 }
 
 /// OAuth access token, kept out of `Debug` output.
-#[doc(hidden)]
 #[derive(Clone)]
 pub struct Token(String);
 
@@ -58,7 +54,6 @@ impl std::fmt::Debug for Token {
     }
 }
 
-#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct Config {
     pub source: PathBuf,

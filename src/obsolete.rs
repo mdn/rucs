@@ -14,7 +14,6 @@ use crate::tasks::run_all;
 const LIST_PAGE_SIZE: usize = 1000;
 const MAX_LISTED_OBSOLETE: usize = 20;
 
-#[doc(hidden)]
 /// What `Obsolete` found and did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Deletion {

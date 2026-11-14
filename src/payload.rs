@@ -27,7 +27,11 @@ pub(crate) struct Payload {
 fn should_compress(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_none_or(|extension| !INCOMPRESSIBLE.contains(&extension.to_ascii_lowercase().as_str()))
+        .is_none_or(|extension| {
+            !INCOMPRESSIBLE
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
 }
 
 pub(crate) fn prepare(path: &Path, compression: Compression, crc32c: bool) -> Result<Payload> {

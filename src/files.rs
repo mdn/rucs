@@ -10,6 +10,11 @@ pub(crate) struct Found {
     pub(crate) size: u64,
 }
 
+/// The part of `key` before its last `/`, empty at the root.
+pub(crate) fn folder(key: &str) -> &str {
+    key.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
 pub(crate) fn collect_files(source: &Path, sizes: bool) -> Result<Vec<Found>> {
     if !source.is_dir() {
         bail!("{} is not a directory", source.display());

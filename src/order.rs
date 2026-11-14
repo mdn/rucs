@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use fastrand::Rng;
 
+use crate::files::folder;
+
 /// Sequence in which files are uploaded.
 ///
 /// Every variant mixes folders randomly, because writes clustered in a narrow key range hit
@@ -26,10 +28,6 @@ impl Order {
     }
 }
 
-fn folder(key: &str) -> &str {
-    key.rsplit_once('/').map_or("", |(folder, _)| folder)
-}
-
 /// Reorders `items`; `describe` returns the key and size of an item.
 pub fn arrange<T>(
     items: Vec<T>,
@@ -37,51 +35,65 @@ pub fn arrange<T>(
     rng: &mut Rng,
     describe: impl Fn(&T) -> (&str, u64),
 ) -> Vec<T> {
-    let sequence = if order == Order::Random {
-        let mut sequence: Vec<usize> = (0..items.len()).collect();
-        rng.shuffle(&mut sequence);
-        sequence
-    } else {
-        // Grouped in order of first appearance, so that a seeded `rng` gives a fixed result.
-        let mut index: HashMap<&str, usize> = HashMap::new();
-        let mut folders: Vec<Vec<usize>> = Vec::new();
-        for (at, item) in items.iter().enumerate() {
-            let group = *index.entry(folder(describe(item).0)).or_insert_with(|| {
-                folders.push(Vec::new());
-                folders.len() - 1
-            });
-            folders[group].push(at);
+    let sequence = match order {
+        Order::Random => {
+            let mut sequence: Vec<usize> = (0..items.len()).collect();
+            rng.shuffle(&mut sequence);
+            sequence
         }
-        for members in &mut folders {
-            rng.shuffle(members);
-        }
-        if order == Order::Spread {
-            spread(&folders, rng)
-        } else {
-            if order == Order::LargeSeed {
-                for members in &mut folders {
-                    let largest = (0..members.len())
-                        .max_by_key(|&at| describe(&items[members[at]]).1)
-                        .unwrap_or(0);
-                    members.swap(0, largest);
-                }
+        Order::Seed => seeded(&shuffled_folders(&items, rng, &describe), rng),
+        Order::LargeSeed => {
+            let mut folders = shuffled_folders(&items, rng, &describe);
+            for members in &mut folders {
+                let largest = (0..members.len())
+                    .max_by_key(|&at| describe(&items[members[at]]).1)
+                    .unwrap_or(0);
+                members.swap(0, largest);
             }
-            let mut seeds: Vec<usize> = folders.iter().map(|members| members[0]).collect();
-            let mut rest: Vec<usize> = folders
-                .iter()
-                .flat_map(|members| members[1..].iter().copied())
-                .collect();
-            rng.shuffle(&mut seeds);
-            rng.shuffle(&mut rest);
-            seeds.extend(rest);
-            seeds
+            seeded(&folders, rng)
         }
+        Order::Spread => spread(&shuffled_folders(&items, rng, &describe), rng),
     };
     let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
     sequence
         .into_iter()
         .map(|at| slots[at].take().expect("every index occurs once"))
         .collect()
+}
+
+/// The indices of `items` by folder, shuffled within each folder.
+fn shuffled_folders<T>(
+    items: &[T],
+    rng: &mut Rng,
+    describe: &impl Fn(&T) -> (&str, u64),
+) -> Vec<Vec<usize>> {
+    // Grouped in order of first appearance, so that a seeded `rng` gives a fixed result.
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut folders: Vec<Vec<usize>> = Vec::new();
+    for (at, item) in items.iter().enumerate() {
+        let group = *index.entry(folder(describe(item).0)).or_insert_with(|| {
+            folders.push(Vec::new());
+            folders.len() - 1
+        });
+        folders[group].push(at);
+    }
+    for members in &mut folders {
+        rng.shuffle(members);
+    }
+    folders
+}
+
+/// The first file of every folder, then the rest, each part shuffled.
+fn seeded(folders: &[Vec<usize>], rng: &mut Rng) -> Vec<usize> {
+    let mut seeds: Vec<usize> = folders.iter().map(|members| members[0]).collect();
+    let mut rest: Vec<usize> = folders
+        .iter()
+        .flat_map(|members| members[1..].iter().copied())
+        .collect();
+    rng.shuffle(&mut seeds);
+    rng.shuffle(&mut rest);
+    seeds.extend(rest);
+    seeds
 }
 
 /// Gives the `k` files of a folder the sort keys `phase + j/k` (mod 1) with a random phase.

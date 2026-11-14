@@ -3,6 +3,8 @@ use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::files::folder;
+
 /// Who else was recently writing near an object whose parent folder already existed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Neighbour {
@@ -30,10 +32,6 @@ impl fmt::Display for Neighbour {
 pub struct Conflicts {
     window: Duration,
     recent: Mutex<BTreeMap<String, Vec<(Instant, String)>>>,
-}
-
-fn folder(key: &str) -> &str {
-    key.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
 impl Conflicts {
