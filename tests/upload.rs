@@ -335,8 +335,9 @@ async fn backs_off_and_completes_when_throttled() {
     let source = tempfile::tempdir().unwrap();
     write_files(source.path(), 600);
 
+    // No capacity at all, so the throttling does not depend on how fast the runner sends.
     let bucket = Arc::new(Bucket {
-        capacity: Some(16),
+        capacity: Some(0),
         ..Default::default()
     });
     let summary = run(config(source.path(), serve(Arc::clone(&bucket)).await))
@@ -346,7 +347,7 @@ async fn backs_off_and_completes_when_throttled() {
     assert_eq!(summary.files, 600);
     assert_eq!(summary.failed, 0);
     assert_eq!(bucket.objects.lock().unwrap().len(), 600);
-    assert!(summary.retries > 0, "expected retries");
+    assert_eq!(summary.retries, 600 * MAX_THROTTLES_PER_OBJECT as u64);
     assert_eq!(summary.retry_causes.get("429"), Some(&summary.retries));
     assert!(summary.limit_decreases > 0, "expected the limit to drop");
 }
