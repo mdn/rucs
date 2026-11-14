@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use rucs::limiter::Bounds;
-use rucs::{Compression, Config, DEFAULT_ENDPOINT, run};
+use rucs::{Compression, Config, DEFAULT_ENDPOINT, Obsolete, run};
 
 /// Upload a directory to Cloud Storage, adapting concurrency to API backpressure.
 #[derive(Parser)]
@@ -65,7 +65,19 @@ struct Cli {
     #[arg(long)]
     stats_file: Option<PathBuf>,
 
-    /// Cloud Storage XML API endpoint.
+    /// After a fully successful upload, delete the objects under the destination prefix that were not uploaded.
+    #[arg(long)]
+    delete_obsolete: bool,
+
+    /// With --delete-obsolete: never delete objects under this prefix, relative to the destination (repeatable).
+    #[arg(long, requires = "delete_obsolete", value_parser = non_empty)]
+    keep: Vec<String>,
+
+    /// With --delete-obsolete: only list the objects that would be deleted.
+    #[arg(long, requires = "delete_obsolete")]
+    dry_run: bool,
+
+    /// Cloud Storage endpoint (XML and JSON API).
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     endpoint: String,
 }
@@ -75,6 +87,13 @@ fn positive_usize(value: &str) -> Result<usize, String> {
         Ok(0) => Err("must be at least 1".to_owned()),
         Ok(value) => Ok(value),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+fn non_empty(value: &str) -> Result<String, String> {
+    match value.trim_matches('/') {
+        "" => Err("must not be empty".to_owned()),
+        _ => Ok(value.to_owned()),
     }
 }
 
@@ -150,6 +169,10 @@ async fn main_inner() -> Result<()> {
         timeout: Duration::from_secs(cli.timeout),
         stats_interval: Duration::from_secs(cli.stats_interval.max(1)),
         stats_file: cli.stats_file,
+        delete_obsolete: cli.delete_obsolete.then_some(Obsolete {
+            keep: cli.keep,
+            dry_run: cli.dry_run,
+        }),
     })
     .await?;
     println!("{summary}");
@@ -206,6 +229,35 @@ mod tests {
                 .chain(args.iter().copied());
             let actual = Cli::try_parse_from(argv).ok().map(|cli| compression(&cli));
             assert_eq!(actual, expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn keep_and_dry_run_need_delete_obsolete() {
+        let cases: [(&[&str], bool); 7] = [
+            (&[], true),
+            (&["--delete-obsolete"], true),
+            (&["--delete-obsolete", "--keep", "static/"], true),
+            (
+                &[
+                    "--delete-obsolete",
+                    "--keep",
+                    "a",
+                    "--keep",
+                    "b",
+                    "--dry-run",
+                ],
+                true,
+            ),
+            (&["--keep", "static/"], false),
+            (&["--dry-run"], false),
+            (&["--delete-obsolete", "--keep", "/"], false),
+        ];
+        for (args, valid) in cases {
+            let argv = ["rucs", "dir", "gs://bucket"]
+                .into_iter()
+                .chain(args.iter().copied());
+            assert_eq!(Cli::try_parse_from(argv).is_ok(), valid, "{args:?}");
         }
     }
 

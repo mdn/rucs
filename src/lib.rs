@@ -2,6 +2,7 @@ pub mod conflicts;
 pub mod limiter;
 pub mod stats;
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +17,8 @@ use flate2::write::GzEncoder;
 use reqwest::header::{
     CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER,
 };
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Client, RequestBuilder, StatusCode, Url};
+use serde::Deserialize;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinSet;
 use walkdir::WalkDir;
@@ -37,6 +39,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const CUT_INTERVAL: Duration = Duration::from_secs(3);
 const CONFLICT_WINDOW: Duration = Duration::from_secs(2);
 const MAX_REPORTED_FAILURES: usize = 20;
+const LIST_PAGE_SIZE: usize = 1000;
 
 /// `Content-Encoding` to store compressible files with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +49,25 @@ pub enum Compression {
     Gzip(u32),
     /// Level 1-22.
     Zstd(i32),
+}
+
+/// Deletes objects under the destination prefix that the upload did not write.
+#[derive(Clone, Debug, Default)]
+pub struct Obsolete {
+    /// Prefixes relative to the destination whose objects are never deleted.
+    pub keep: Vec<String>,
+    /// Only report what would be deleted.
+    pub dry_run: bool,
+}
+
+/// What `Obsolete` found and did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Deletion {
+    pub found: u64,
+    pub deleted: u64,
+    /// Replaced after listing, so left alone.
+    pub changed: u64,
+    pub dry_run: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +87,8 @@ pub struct Config {
     pub timeout: Duration,
     pub stats_interval: Duration,
     pub stats_file: Option<PathBuf>,
+    /// Delete obsolete objects after a fully successful upload; needs a non-empty `prefix`.
+    pub delete_obsolete: Option<Obsolete>,
 }
 
 struct Shared {
@@ -87,8 +111,17 @@ struct Payload {
     crc32c: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Put,
+    List,
+    Delete,
+}
+
 enum Outcome {
-    Done,
+    Done(Bytes),
+    /// A delete whose generation precondition failed: the object was replaced after listing.
+    Changed,
     Retry {
         /// Status code or kind of transport error, for the retry statistics.
         cause: String,
@@ -103,6 +136,9 @@ enum Outcome {
 
 pub async fn run(config: Config) -> Result<Summary> {
     validate_headers(&config)?;
+    if config.delete_obsolete.is_some() && config.prefix.is_empty() {
+        bail!("deleting obsolete objects needs a destination prefix, not a whole bucket");
+    }
     let base_url = Url::parse(&config.endpoint)
         .with_context(|| format!("invalid endpoint {}", config.endpoint))?;
     let client = build_client(&config)?;
@@ -114,6 +150,11 @@ pub async fn run(config: Config) -> Result<Summary> {
     if files.is_empty() {
         bail!("no files found in {}", config.source.display());
     }
+    let expected: HashSet<String> = if config.delete_obsolete.is_some() {
+        files.iter().map(|(_, key)| key.clone()).collect()
+    } else {
+        HashSet::new()
+    };
 
     let csv = config
         .stats_file
@@ -166,7 +207,7 @@ pub async fn run(config: Config) -> Result<Summary> {
     }
 
     let _ = stop.send(());
-    let summary = reporter.await?;
+    let mut summary = reporter.await?;
 
     if !failures.is_empty() {
         let shown = failures
@@ -180,6 +221,9 @@ pub async fn run(config: Config) -> Result<Summary> {
             failures.len(),
             shared.stats.total_files
         );
+    }
+    if let Some(obsolete) = &shared.config.delete_obsolete {
+        summary.deletion = Some(delete_obsolete(&shared, obsolete, &expected).await?);
     }
     Ok(summary)
 }
@@ -299,6 +343,46 @@ async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
     let url = object_url(&shared.base_url, &config.bucket, &config.prefix, key)?;
     let content_type = mime_guess::from_path(path).first_or_octet_stream();
 
+    send(shared, Op::Put, key, || {
+        let mut request = shared
+            .client
+            .put(url.clone())
+            .bearer_auth(&config.token)
+            .header(CONTENT_TYPE, content_type.as_ref())
+            // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
+            .header(CONTENT_LENGTH, payload.body.len())
+            .body(payload.body.clone());
+        if let Some(encoding) = payload.encoding {
+            request = request.header(CONTENT_ENCODING, encoding);
+        }
+        if let Some(crc32c) = &payload.crc32c {
+            request = request.header("x-goog-hash", format!("crc32c={crc32c}"));
+        }
+        if let Some(cache_control) = &config.cache_control {
+            request = request.header(CACHE_CONTROL, cache_control);
+        }
+        request
+    })
+    .await?;
+    shared
+        .stats
+        .uploaded(payload.raw_len, payload.body.len() as u64);
+    Ok(())
+}
+
+enum Sent {
+    Done(Bytes),
+    Changed,
+}
+
+/// Sends the request built by `build` until it is accepted, with the shared limiter and backoff.
+async fn send(
+    shared: &Arc<Shared>,
+    op: Op,
+    key: &str,
+    build: impl Fn() -> RequestBuilder,
+) -> Result<Sent> {
+    let config = &shared.config;
     let mut last_reason = String::new();
     for attempt in 0..config.max_attempts {
         if shared.abort.load(Ordering::Relaxed) {
@@ -306,33 +390,22 @@ async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
         }
         let (outcome, generation) = {
             let permit = shared.limiter.acquire().await;
-            shared.conflicts.started(key);
-            let mut request = shared
-                .client
-                .put(url.clone())
-                .bearer_auth(&config.token)
-                .header(CONTENT_TYPE, content_type.as_ref())
-                // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
-                .header(CONTENT_LENGTH, payload.body.len())
-                .body(payload.body.clone());
-            if let Some(encoding) = payload.encoding {
-                request = request.header(CONTENT_ENCODING, encoding);
+            if op == Op::Put {
+                shared.conflicts.started(key);
             }
-            if let Some(crc32c) = &payload.crc32c {
-                request = request.header("x-goog-hash", format!("crc32c={crc32c}"));
-            }
-            if let Some(cache_control) = &config.cache_control {
-                request = request.header(CACHE_CONTROL, cache_control);
-            }
-            (classify(request.send().await).await, permit.generation())
+            (
+                classify(build().send().await, op).await,
+                permit.generation(),
+            )
         };
         match outcome {
-            Outcome::Done => {
+            Outcome::Done(body) => {
                 shared.limiter.on_success();
-                shared
-                    .stats
-                    .uploaded(payload.raw_len, payload.body.len() as u64);
-                return Ok(());
+                return Ok(Sent::Done(body));
+            }
+            Outcome::Changed => {
+                shared.limiter.on_success();
+                return Ok(Sent::Changed);
             }
             Outcome::Fatal { reason, abort } => {
                 if abort {
@@ -345,7 +418,7 @@ async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
                 reason,
                 after,
             } => {
-                if cause == "409" {
+                if cause == "409" && op == Op::Put {
                     cause = format!("409 next to {}", shared.conflicts.neighbour(key));
                 }
                 shared.limiter.on_backpressure(generation);
@@ -367,7 +440,177 @@ async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
     )
 }
 
-async fn classify(response: reqwest::Result<reqwest::Response>) -> Outcome {
+#[derive(Deserialize)]
+struct Listing {
+    #[serde(default)]
+    items: Vec<Listed>,
+    #[serde(rename = "nextPageToken")]
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    name: String,
+    generation: String,
+}
+
+/// Whether `key` is `keep` itself or lies below it, at a path segment boundary.
+fn is_kept(key: &str, keep: &[&str]) -> bool {
+    keep.iter().any(|kept| {
+        key.strip_prefix(kept)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+async fn list_objects(shared: &Arc<Shared>, prefix: &str) -> Result<Vec<Listed>> {
+    let config = &shared.config;
+    let mut objects = Vec::new();
+    let mut page_token: Option<String> = None;
+    loop {
+        let mut url = shared.base_url.clone();
+        url.path_segments_mut()
+            .map_err(|()| anyhow!("endpoint cannot be a base URL"))?
+            .pop_if_empty()
+            .extend(["storage", "v1", "b", &config.bucket, "o"]);
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("prefix", prefix)
+                .append_pair("fields", "items(name,generation),nextPageToken")
+                .append_pair("maxResults", &LIST_PAGE_SIZE.to_string());
+            if let Some(token) = &page_token {
+                query.append_pair("pageToken", token);
+            }
+        }
+        let request = || shared.client.get(url.clone()).bearer_auth(&config.token);
+        let Sent::Done(body) = send(shared, Op::List, prefix, request)
+            .await
+            .context("cannot list objects")?
+        else {
+            unreachable!("listing sends no precondition");
+        };
+        let page: Listing = serde_json::from_slice(&body).context("cannot parse listing")?;
+        objects.extend(page.items);
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            return Ok(objects);
+        }
+    }
+}
+
+async fn delete_object(shared: &Arc<Shared>, name: &str, generation: &str) -> Result<Sent> {
+    let config = &shared.config;
+    let url = object_url(&shared.base_url, &config.bucket, "", name)?;
+    send(shared, Op::Delete, name, || {
+        shared
+            .client
+            .delete(url.clone())
+            .bearer_auth(&config.token)
+            // A replacement after listing must survive.
+            .header("x-goog-if-generation-match", generation)
+    })
+    .await
+}
+
+/// Deletes the objects under the destination that `expected` (the uploaded keys) and `options.keep` do not cover.
+async fn delete_obsolete(
+    shared: &Arc<Shared>,
+    options: &Obsolete,
+    expected: &HashSet<String>,
+) -> Result<Deletion> {
+    let prefix = format!("{}/", shared.config.prefix);
+    let keep: Vec<&str> = options
+        .keep
+        .iter()
+        .map(|kept| kept.trim_matches('/'))
+        .filter(|kept| !kept.is_empty())
+        .collect();
+
+    let mut obsolete: Vec<Listed> = list_objects(shared, &prefix)
+        .await?
+        .into_iter()
+        .filter(|object| {
+            // Folder placeholders hold no content.
+            !object.name.ends_with('/')
+                && object.name.strip_prefix(&prefix).is_some_and(|key| {
+                    !key.is_empty() && !expected.contains(key) && !is_kept(key, &keep)
+                })
+        })
+        .collect();
+    obsolete.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut deletion = Deletion {
+        found: obsolete.len() as u64,
+        dry_run: options.dry_run,
+        ..Deletion::default()
+    };
+    let verb = if options.dry_run {
+        "would delete"
+    } else {
+        "deleting"
+    };
+    eprintln!("{verb} {} obsolete objects under {prefix}", obsolete.len());
+    for object in obsolete.iter().take(MAX_REPORTED_FAILURES) {
+        eprintln!("  {}", object.name);
+    }
+    if obsolete.len() > MAX_REPORTED_FAILURES {
+        eprintln!("  ... and {} more", obsolete.len() - MAX_REPORTED_FAILURES);
+    }
+    if options.dry_run {
+        return Ok(deletion);
+    }
+
+    let mut failures = Vec::new();
+    let mut tasks = JoinSet::new();
+    for object in obsolete {
+        while tasks.len() >= shared.limiter.limit() * 2 {
+            reap(&mut tasks, &mut deletion, &mut failures).await;
+        }
+        if shared.abort.load(Ordering::Relaxed) {
+            break;
+        }
+        let shared = Arc::clone(shared);
+        tasks.spawn(async move {
+            delete_object(&shared, &object.name, &object.generation)
+                .await
+                .with_context(|| object.name)
+        });
+    }
+    while !tasks.is_empty() {
+        reap(&mut tasks, &mut deletion, &mut failures).await;
+    }
+
+    if !failures.is_empty() {
+        let shown = failures
+            .iter()
+            .take(MAX_REPORTED_FAILURES)
+            .map(|error| format!("  {error:#}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!(
+            "{} of {} deletions failed:\n{shown}",
+            failures.len(),
+            deletion.found
+        );
+    }
+    Ok(deletion)
+}
+
+async fn reap(
+    tasks: &mut JoinSet<Result<Sent>>,
+    deletion: &mut Deletion,
+    failures: &mut Vec<anyhow::Error>,
+) {
+    match tasks.join_next().await {
+        Some(Ok(Ok(Sent::Done(_)))) => deletion.deleted += 1,
+        Some(Ok(Ok(Sent::Changed))) => deletion.changed += 1,
+        Some(Ok(Err(error))) => failures.push(error),
+        Some(Err(error)) => failures.push(anyhow!(error)),
+        None => {}
+    }
+}
+
+async fn classify(response: reqwest::Result<reqwest::Response>, op: Op) -> Outcome {
     let response = match response {
         Ok(response) => response,
         // Timeouts and resets are how an overloaded endpoint usually shows up.
@@ -394,7 +637,14 @@ async fn classify(response: reqwest::Result<reqwest::Response>) -> Outcome {
     };
     let status = response.status();
     if status.is_success() {
-        return Outcome::Done;
+        return match response.bytes().await {
+            Ok(body) => Outcome::Done(body),
+            Err(error) => Outcome::Retry {
+                cause: "transport".to_owned(),
+                reason: error_chain(&error),
+                after: None,
+            },
+        };
     }
     let after = response
         .headers()
@@ -405,6 +655,9 @@ async fn classify(response: reqwest::Result<reqwest::Response>) -> Outcome {
     let body = response.text().await.unwrap_or_default();
     let reason = format!("{status}: {}", body.chars().take(300).collect::<String>());
     match status {
+        // Already gone, which is what a delete wants.
+        StatusCode::NOT_FOUND if op == Op::Delete => Outcome::Done(Bytes::new()),
+        StatusCode::PRECONDITION_FAILED if op == Op::Delete => Outcome::Changed,
         // Under load, Cloud Storage answers 412 although no precondition is sent, and
         // 409 FolderAlreadyExists when concurrent writes create the same parent folder.
         StatusCode::REQUEST_TIMEOUT
@@ -420,7 +673,7 @@ async fn classify(response: reqwest::Result<reqwest::Response>) -> Outcome {
             reason,
             after,
         },
-        // A 404 on an object PUT means the bucket does not exist.
+        // A 404 on an object PUT or a listing means the bucket does not exist.
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
             Outcome::Fatal {
                 reason,
@@ -504,6 +757,21 @@ mod tests {
             let url = object_url(&base, "bucket", case.prefix, case.key).unwrap();
             assert_eq!(url.as_str(), case.expected, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn keep_matches_whole_path_segments() {
+        let cases = [
+            ("static/a.js", true),
+            ("static", true),
+            ("static-old/a.js", false),
+            ("en-us/static/a.js", false),
+            ("other/a.js", false),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(is_kept(key, &["static"]), expected, "{key}");
+        }
+        assert!(!is_kept("static/a.js", &[]), "no kept prefixes");
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub struct Summary {
     pub peak_files_per_s: f64,
     pub peak_wire_mb_per_s: f64,
     pub elapsed: Duration,
+    /// Set by `run` after the obsolete objects were handled.
+    pub deletion: Option<crate::Deletion>,
 }
 
 impl Stats {
@@ -136,6 +138,21 @@ impl std::fmt::Display for Summary {
                 .collect::<Vec<_>>()
                 .join(", ");
             write!(f, "\n  retry causes: {causes}")?;
+        }
+        if let Some(deletion) = &self.deletion {
+            if deletion.dry_run {
+                write!(
+                    f,
+                    "\n  obsolete: {} found, none deleted (dry run)",
+                    deletion.found
+                )?;
+            } else {
+                write!(
+                    f,
+                    "\n  obsolete: {} found, {} deleted, {} replaced since listing",
+                    deletion.found, deletion.deleted, deletion.changed
+                )?;
+            }
         }
         Ok(())
     }
@@ -239,6 +256,7 @@ pub async fn report(
         peak_files_per_s,
         peak_wire_mb_per_s,
         elapsed: start.elapsed(),
+        deletion: None,
     };
     // Runs shorter than one interval never produce a sample.
     summary.peak_files_per_s = summary.peak_files_per_s.max(summary.files_per_s());

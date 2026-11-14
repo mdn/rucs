@@ -1,25 +1,27 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::put;
+use axum::routing::{get, put};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
 use rucs::limiter::Bounds;
-use rucs::{Compression, Config, run};
+use rucs::{Compression, Config, Deletion, Obsolete, run};
 
 const MAX_THROTTLES_PER_OBJECT: usize = 3;
 
 struct Object {
+    generation: u64,
     body: Bytes,
     content_type: String,
     content_encoding: Option<String>,
@@ -40,6 +42,39 @@ struct Bucket {
     reject_all_with: Option<StatusCode>,
     /// Answers each object's first request with `429` and `Retry-After: 0`.
     retry_after_zero_once: bool,
+    next_generation: AtomicU64,
+    /// Objects per listing page, to exercise pagination.
+    list_page_size: Option<usize>,
+    /// After the last listing page, replaced by a new generation.
+    replace_after_list: Mutex<Vec<String>>,
+    /// After the last listing page, deleted.
+    remove_after_list: Mutex<Vec<String>>,
+    deletes: AtomicUsize,
+}
+
+impl Bucket {
+    fn seed(&self, keys: &[&str]) {
+        for key in keys {
+            self.objects.lock().unwrap().insert(
+                (*key).to_owned(),
+                Object {
+                    generation: self.next_generation.fetch_add(1, Ordering::SeqCst),
+                    body: Bytes::from_static(b"old"),
+                    content_type: String::new(),
+                    content_encoding: None,
+                    cache_control: None,
+                    hash: None,
+                    content_length: None,
+                },
+            );
+        }
+    }
+
+    fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<_> = self.objects.lock().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
 }
 
 async fn put_object(
@@ -76,9 +111,11 @@ async fn put_object(
             .get(name)
             .map(|value| value.to_str().unwrap().to_owned())
     };
+    let generation = bucket.next_generation.fetch_add(1, Ordering::SeqCst);
     bucket.objects.lock().unwrap().insert(
         key,
         Object {
+            generation,
             body,
             content_type: header("content-type").unwrap_or_default(),
             content_encoding: header("content-encoding"),
@@ -90,9 +127,78 @@ async fn put_object(
     StatusCode::OK.into_response()
 }
 
+async fn list_objects(
+    State(bucket): State<Arc<Bucket>>,
+    UrlPath(_bucket): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let prefix = query.get("prefix").cloned().unwrap_or_default();
+    let requested = query
+        .get("maxResults")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1000);
+    let size = bucket
+        .list_page_size
+        .map_or(requested, |size| size.min(requested));
+    let start: usize = query
+        .get("pageToken")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+
+    let mut listed: Vec<(String, u64)> = bucket
+        .objects
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name.starts_with(&prefix))
+        .map(|(name, object)| (name.clone(), object.generation))
+        .collect();
+    listed.sort();
+    let items: Vec<_> = listed
+        .iter()
+        .skip(start)
+        .take(size)
+        .map(|(name, generation)| serde_json::json!({"name": name, "generation": generation.to_string()}))
+        .collect();
+    let next = (start + size < listed.len()).then(|| (start + size).to_string());
+    if next.is_none() {
+        let mut objects = bucket.objects.lock().unwrap();
+        for key in bucket.replace_after_list.lock().unwrap().iter() {
+            if let Some(object) = objects.get_mut(key) {
+                object.generation = bucket.next_generation.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        for key in bucket.remove_after_list.lock().unwrap().iter() {
+            objects.remove(key);
+        }
+    }
+    Json(serde_json::json!({"items": items, "nextPageToken": next})).into_response()
+}
+
+async fn delete_object(
+    State(bucket): State<Arc<Bucket>>,
+    UrlPath((_bucket, key)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    bucket.deletes.fetch_add(1, Ordering::SeqCst);
+    let mut objects = bucket.objects.lock().unwrap();
+    let Some(object) = objects.get(&key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let expected = headers
+        .get("x-goog-if-generation-match")
+        .map(|value| value.to_str().unwrap().to_owned());
+    if expected.is_some_and(|expected| expected != object.generation.to_string()) {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    objects.remove(&key);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn serve(bucket: Arc<Bucket>) -> String {
     let app = Router::new()
-        .route("/{bucket}/{*key}", put(put_object))
+        .route("/storage/v1/b/{bucket}/o", get(list_objects))
+        .route("/{bucket}/{*key}", put(put_object).delete(delete_object))
         .with_state(bucket);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -120,6 +226,7 @@ fn config(source: &Path, endpoint: String) -> Config {
         timeout: Duration::from_secs(10),
         stats_interval: Duration::from_millis(100),
         stats_file: None,
+        delete_obsolete: None,
     }
 }
 
@@ -416,4 +523,169 @@ async fn stores_compressible_files_with_content_encoding() {
         };
         assert_eq!(decoded, html.as_bytes(), "{label}");
     }
+}
+
+const STALE: [&str; 5] = [
+    "deployments/1/old/index.html",
+    "deployments/1/static/old.js",
+    "deployments/1/static-other/x.js",
+    "deployments/1/en-us/docs/page 0/index.html",
+    "deployments/10/unrelated.txt",
+];
+
+fn obsolete(keep: &[&str], dry_run: bool) -> Obsolete {
+    Obsolete {
+        keep: keep.iter().map(|kept| (*kept).to_owned()).collect(),
+        dry_run,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_obsolete_objects_except_kept_prefixes() {
+    struct Case {
+        name: &'static str,
+        obsolete: Obsolete,
+        remaining: Vec<&'static str>,
+        deletion: Deletion,
+    }
+    let cases = [
+        Case {
+            name: "keep static",
+            obsolete: obsolete(&["static/"], false),
+            remaining: vec![
+                "deployments/1/en-us/docs/page 0/index.html",
+                "deployments/1/en-us/docs/page 1/index.html",
+                "deployments/1/en-us/docs/page 2/index.html",
+                "deployments/1/static/old.js",
+                "deployments/10/unrelated.txt",
+            ],
+            deletion: Deletion {
+                found: 2,
+                deleted: 2,
+                ..Deletion::default()
+            },
+        },
+        Case {
+            name: "nothing kept",
+            obsolete: obsolete(&[], false),
+            remaining: vec![
+                "deployments/1/en-us/docs/page 0/index.html",
+                "deployments/1/en-us/docs/page 1/index.html",
+                "deployments/1/en-us/docs/page 2/index.html",
+                "deployments/10/unrelated.txt",
+            ],
+            deletion: Deletion {
+                found: 3,
+                deleted: 3,
+                ..Deletion::default()
+            },
+        },
+        Case {
+            name: "dry run",
+            obsolete: obsolete(&["static"], true),
+            remaining: vec![
+                "deployments/1/en-us/docs/page 0/index.html",
+                "deployments/1/en-us/docs/page 1/index.html",
+                "deployments/1/en-us/docs/page 2/index.html",
+                "deployments/1/old/index.html",
+                "deployments/1/static-other/x.js",
+                "deployments/1/static/old.js",
+                "deployments/10/unrelated.txt",
+            ],
+            deletion: Deletion {
+                found: 2,
+                dry_run: true,
+                ..Deletion::default()
+            },
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_files(source.path(), 3);
+        let bucket = Arc::new(Bucket {
+            // Smaller than the listing, to walk several pages.
+            list_page_size: Some(2),
+            ..Default::default()
+        });
+        bucket.seed(&STALE);
+        let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+        config.delete_obsolete = Some(case.obsolete);
+
+        let summary = run(config).await.unwrap();
+
+        assert_eq!(summary.deletion, Some(case.deletion), "{}", case.name);
+        assert_eq!(bucket.keys(), case.remaining, "{}", case.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaves_objects_replaced_after_listing() {
+    let source = tempfile::tempdir().unwrap();
+    write_files(source.path(), 1);
+    let bucket = Arc::new(Bucket::default());
+    bucket.seed(&STALE);
+    *bucket.replace_after_list.lock().unwrap() = vec!["deployments/1/old/index.html".into()];
+    *bucket.remove_after_list.lock().unwrap() = vec!["deployments/1/static/old.js".into()];
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.delete_obsolete = Some(obsolete(&[], false));
+
+    let summary = run(config).await.unwrap();
+
+    // The replaced object survives, and an object that is already gone counts as deleted.
+    assert_eq!(
+        summary.deletion,
+        Some(Deletion {
+            found: 3,
+            deleted: 2,
+            changed: 1,
+            dry_run: false,
+        })
+    );
+    assert_eq!(
+        bucket.keys(),
+        [
+            "deployments/1/en-us/docs/page 0/index.html",
+            "deployments/1/old/index.html",
+            "deployments/10/unrelated.txt",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_nothing_when_an_upload_fails() {
+    let source = tempfile::tempdir().unwrap();
+    write_files(source.path(), 3);
+    // A 400 fails each upload without aborting the run, unlike a 403.
+    let bucket = Arc::new(Bucket {
+        reject_all_with: Some(StatusCode::BAD_REQUEST),
+        ..Default::default()
+    });
+    bucket.seed(&STALE);
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.delete_obsolete = Some(obsolete(&[], false));
+
+    run(config).await.unwrap_err();
+
+    assert_eq!(bucket.keys().len(), STALE.len());
+    assert_eq!(bucket.deletes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_to_delete_across_a_whole_bucket() {
+    let source = tempfile::tempdir().unwrap();
+    write_files(source.path(), 3);
+    let bucket = Arc::new(Bucket::default());
+    bucket.seed(&["other/file.txt"]);
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.prefix = String::new();
+    config.delete_obsolete = Some(obsolete(&[], false));
+
+    let error = format!("{:#}", run(config).await.unwrap_err());
+
+    assert!(error.contains("needs a destination prefix"), "{error}");
+    assert_eq!(
+        bucket.keys(),
+        ["other/file.txt"],
+        "nothing uploaded or deleted"
+    );
 }
