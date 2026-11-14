@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stand-in for `gcloud auth print-access-token` in tests/cli.rs.
+if [ -n "$FAKE_GCLOUD_ERROR" ]; then
+  echo "$FAKE_GCLOUD_ERROR" >&2
+  exit 1
+fi
+echo "$FAKE_GCLOUD_TOKEN"
