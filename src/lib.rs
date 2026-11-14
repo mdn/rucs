@@ -72,13 +72,29 @@ pub struct Deletion {
     pub dry_run: bool,
 }
 
+/// OAuth access token, kept out of `Debug` output.
+#[derive(Clone)]
+pub struct Token(String);
+
+impl<T: Into<String>> From<T> for Token {
+    fn from(token: T) -> Self {
+        Self(token.into())
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(<redacted>)")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub source: PathBuf,
     pub bucket: String,
     pub prefix: String,
     pub endpoint: String,
-    pub token: String,
+    pub token: Token,
     pub cache_control: Option<String>,
     pub compression: Compression,
     /// Send the CRC32C of each body so Cloud Storage rejects corrupted uploads.
@@ -250,7 +266,7 @@ fn validate_headers(config: &Config) -> Result<()> {
         HeaderValue::from_str(cache_control)
             .with_context(|| format!("invalid --cache-control value {cache_control:?}"))?;
     }
-    HeaderValue::from_str(&format!("Bearer {}", config.token))
+    HeaderValue::from_str(&format!("Bearer {}", config.token.0))
         .context("access token is not a valid HTTP header value")?;
     Ok(())
 }
@@ -368,7 +384,7 @@ async fn upload(shared: &Arc<Shared>, path: &Path, key: &str) -> Result<()> {
         let mut request = shared
             .client
             .put(url.clone())
-            .bearer_auth(&config.token)
+            .bearer_auth(&config.token.0)
             .header(CONTENT_TYPE, content_type.as_ref())
             // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
             .header(CONTENT_LENGTH, payload.body.len())
@@ -507,7 +523,7 @@ async fn list_objects(shared: &Arc<Shared>, prefix: &str) -> Result<Vec<Listed>>
                 query.append_pair("pageToken", token);
             }
         }
-        let request = || shared.client.get(url.clone()).bearer_auth(&config.token);
+        let request = || shared.client.get(url.clone()).bearer_auth(&config.token.0);
         let Sent::Done(body) = send(shared, Op::List, prefix, request)
             .await
             .context("cannot list objects")?
@@ -530,7 +546,7 @@ async fn delete_object(shared: &Arc<Shared>, name: &str, generation: &str) -> Re
         shared
             .client
             .delete(url.clone())
-            .bearer_auth(&config.token)
+            .bearer_auth(&config.token.0)
             // A replacement after listing must survive.
             .header("x-goog-if-generation-match", generation)
     })
@@ -741,6 +757,12 @@ fn backoff(config: &Config, attempt: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_is_redacted_in_debug_output() {
+        let debug = format!("{:?}", Token::from("ya29.secret"));
+        assert_eq!(debug, "Token(<redacted>)");
+    }
 
     #[test]
     fn checksum_is_base64_big_endian_crc32c() {

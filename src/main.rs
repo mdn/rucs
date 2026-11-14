@@ -110,7 +110,16 @@ fn parse_destination(destination: &str) -> Result<(String, String)> {
     if bucket.is_empty() {
         bail!("destination has no bucket");
     }
-    Ok((bucket.to_owned(), prefix.trim_matches('/').to_owned()))
+    let prefix = prefix.trim_matches('/');
+    // Uploads and the listing for --delete-obsolete would resolve these differently.
+    if !prefix.is_empty()
+        && prefix
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        bail!("destination prefix must not contain empty, `.` or `..` segments");
+    }
+    Ok((bucket.to_owned(), prefix.to_owned()))
 }
 
 fn compression(cli: &Cli) -> Compression {
@@ -122,7 +131,13 @@ fn compression(cli: &Cli) -> Compression {
 }
 
 async fn gcloud_token() -> Result<String> {
-    let output = tokio::process::Command::new("gcloud")
+    // The Windows SDK ships a batch file, which is only found with its extension.
+    let gcloud = if cfg!(windows) {
+        "gcloud.cmd"
+    } else {
+        "gcloud"
+    };
+    let output = tokio::process::Command::new(gcloud)
         .args(["auth", "print-access-token"])
         .output()
         .await
@@ -160,7 +175,7 @@ async fn main_inner() -> Result<()> {
         bucket,
         prefix,
         endpoint: cli.endpoint,
-        token,
+        token: token.into(),
         cache_control: cli.cache_control,
         compression,
         crc32c: !cli.no_crc32c,
@@ -211,6 +226,9 @@ mod tests {
             ),
             ("bucket/prefix", None),
             ("gs:///prefix", None),
+            ("gs://bucket/a//b", None),
+            ("gs://bucket/a/../b", None),
+            ("gs://bucket/./a", None),
         ];
         for (destination, expected) in cases {
             let actual = parse_destination(destination).ok();
