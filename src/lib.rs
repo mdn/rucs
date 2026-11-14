@@ -25,9 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
-use reqwest::header::HeaderValue;
-use reqwest::{Client, Url};
+use anyhow::{Result, bail};
 use tokio::sync::Semaphore;
 
 #[doc(hidden)]
@@ -39,7 +37,7 @@ use conflicts::Conflicts;
 use files::{Found, collect_files};
 use limiter::Limiter;
 use obsolete::delete_obsolete;
-use request::Shared;
+use request::{Remote, Shared};
 use stats::{Stats, Summary};
 use upload::upload_all;
 
@@ -48,13 +46,10 @@ const CONFLICT_WINDOW: Duration = Duration::from_secs(2);
 
 #[doc(hidden)]
 pub async fn run(config: Config) -> Result<Summary> {
-    validate_headers(&config)?;
     if config.delete_obsolete.is_some() && config.prefix.is_empty() {
         bail!("deleting obsolete objects needs a destination prefix, not a whole bucket");
     }
-    let base_url = Url::parse(&config.endpoint)
-        .with_context(|| format!("invalid endpoint {}", config.endpoint))?;
-    let client = build_client(&config)?;
+    let remote = Remote::new(&config)?;
 
     let collecting = Instant::now();
     let files = arranged_files(&config)?;
@@ -75,8 +70,7 @@ pub async fn run(config: Config) -> Result<Summary> {
         limiter: Limiter::new(config.concurrency, CUT_INTERVAL),
         stats: Arc::new(Stats::new(files.len() as u64)),
         config,
-        base_url,
-        client,
+        remote,
         cpu: Semaphore::new(cpus),
         conflicts: Conflicts::new(CONFLICT_WINDOW),
         abort: AtomicBool::new(false),
@@ -103,26 +97,4 @@ fn arranged_files(config: &Config) -> Result<Vec<Found>> {
         &mut fastrand::Rng::new(),
         |file| (&file.key, file.size),
     ))
-}
-
-fn validate_headers(config: &Config) -> Result<()> {
-    if let Some(cache_control) = &config.cache_control {
-        HeaderValue::from_str(cache_control)
-            .with_context(|| format!("invalid --cache-control value {cache_control:?}"))?;
-    }
-    HeaderValue::from_str(&format!("Bearer {}", config.token.0))
-        .context("access token is not a valid HTTP header value")?;
-    Ok(())
-}
-
-fn build_client(config: &Config) -> Result<Client> {
-    // One connection per request: multiplexing over HTTP/2 caused frequent
-    // connection-level failures under load.
-    Client::builder()
-        .http1_only()
-        .timeout(config.timeout)
-        .connect_timeout(Duration::from_secs(10))
-        .pool_max_idle_per_host(config.concurrency.max)
-        .build()
-        .context("cannot build HTTP client")
 }

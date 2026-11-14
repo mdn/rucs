@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use clap::builder::RangedU64ValueParser;
 use rucs::limiter::Bounds;
 use rucs::order::Order;
 use rucs::{Compression, Config, DEFAULT_ENDPOINT, Obsolete, run};
@@ -39,15 +40,15 @@ struct Cli {
     no_crc32c: bool,
 
     /// Initial number of concurrent requests.
-    #[arg(long, default_value_t = 128)]
+    #[arg(long, default_value_t = 128, value_parser = positive_usize())]
     concurrency: usize,
 
     /// Lower bound for the adaptive concurrency limit.
-    #[arg(long, default_value_t = 8, value_parser = positive_usize)]
+    #[arg(long, default_value_t = 8, value_parser = positive_usize())]
     min_concurrency: usize,
 
     /// Upper bound for the adaptive concurrency limit.
-    #[arg(long, default_value_t = 2048)]
+    #[arg(long, default_value_t = 2048, value_parser = positive_usize())]
     max_concurrency: usize,
 
     /// Upload sequence: `*seed` write one file per folder first, `spread` spaces the files of a folder evenly.
@@ -63,7 +64,7 @@ struct Cli {
     timeout: u64,
 
     /// Seconds between throughput samples.
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
     stats_interval: u64,
 
     /// Write the throughput samples to this CSV file.
@@ -87,12 +88,8 @@ struct Cli {
     endpoint: String,
 }
 
-fn positive_usize(value: &str) -> Result<usize, String> {
-    match value.parse::<usize>() {
-        Ok(0) => Err("must be at least 1".to_owned()),
-        Ok(value) => Ok(value),
-        Err(error) => Err(error.to_string()),
-    }
+fn positive_usize() -> RangedU64ValueParser<usize> {
+    RangedU64ValueParser::new().range(1..)
 }
 
 fn non_empty(value: &str) -> Result<String, String> {
@@ -159,13 +156,7 @@ async fn main_inner() -> Result<()> {
     let cli = Cli::parse();
     let compression = compression(&cli);
     let (bucket, prefix) = parse_destination(&cli.destination)?;
-    if cli.min_concurrency > cli.max_concurrency {
-        bail!(
-            "--min-concurrency ({}) must not exceed --max-concurrency ({})",
-            cli.min_concurrency,
-            cli.max_concurrency
-        );
-    }
+    let concurrency = Bounds::new(cli.concurrency, cli.min_concurrency, cli.max_concurrency)?;
     let token = match cli.token.filter(|token| !token.trim().is_empty()) {
         Some(token) => token,
         None => gcloud_token().await?,
@@ -179,16 +170,12 @@ async fn main_inner() -> Result<()> {
         cache_control: cli.cache_control,
         compression,
         crc32c: !cli.no_crc32c,
-        concurrency: Bounds {
-            start: cli.concurrency,
-            min: cli.min_concurrency,
-            max: cli.max_concurrency,
-        },
+        concurrency,
         order: cli.order,
         max_attempts: cli.max_attempts,
         backoff_base: Duration::from_millis(500),
         timeout: Duration::from_secs(cli.timeout),
-        stats_interval: Duration::from_secs(cli.stats_interval.max(1)),
+        stats_interval: Duration::from_secs(cli.stats_interval),
         stats_file: cli.stats_file,
         delete_obsolete: cli.delete_obsolete.then_some(Obsolete {
             keep: cli.keep,
@@ -313,6 +300,10 @@ mod tests {
             ("--timeout", "1", true),
             ("--min-concurrency", "0", false),
             ("--min-concurrency", "1", true),
+            ("--concurrency", "0", false),
+            ("--max-concurrency", "0", false),
+            ("--stats-interval", "0", false),
+            ("--stats-interval", "1", true),
             ("--zstd-level", "0", false),
             ("--zstd-level", "3", true),
         ];

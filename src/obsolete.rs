@@ -52,7 +52,7 @@ async fn list_objects(shared: &Shared, prefix: &str) -> Result<Vec<Listed>> {
     let mut objects = Vec::new();
     let mut page_token: Option<String> = None;
     loop {
-        let mut url = shared.base_url.clone();
+        let mut url = shared.remote.base_url.clone();
         url.path_segments_mut()
             .map_err(|()| anyhow!("endpoint cannot be a base URL"))?
             .pop_if_empty()
@@ -67,7 +67,7 @@ async fn list_objects(shared: &Shared, prefix: &str) -> Result<Vec<Listed>> {
                 query.append_pair("pageToken", token);
             }
         }
-        let request = || shared.request(Method::GET, url.clone());
+        let request = || shared.remote.request(Method::GET, url.clone());
         let listed = send(shared, Op::List, prefix, request)
             .await
             .context("cannot list objects")?;
@@ -89,9 +89,10 @@ enum Deleted {
 
 async fn delete_object(shared: &Shared, name: &str, generation: &str) -> Result<Deleted> {
     let config = &shared.config;
-    let url = object_url(&shared.base_url, &config.bucket, "", name)?;
+    let url = object_url(&shared.remote.base_url, &config.bucket, "", name)?;
     let accepted = send(shared, Op::Delete, name, || {
         shared
+            .remote
             .request(Method::DELETE, url.clone())
             // A replacement after listing must survive.
             .header("x-goog-if-generation-match", generation)

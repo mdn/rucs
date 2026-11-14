@@ -2,13 +2,36 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::{Result, bail};
 use tokio::sync::Semaphore;
 
+/// Concurrency limits with `1 <= min <= start <= max`.
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds {
-    pub start: usize,
-    pub min: usize,
-    pub max: usize,
+    start: usize,
+    min: usize,
+    max: usize,
+}
+
+impl Bounds {
+    /// Clamps `start` into `min..=max`.
+    pub fn new(start: usize, min: usize, max: usize) -> Result<Self> {
+        if min == 0 {
+            bail!("--min-concurrency must be at least 1");
+        }
+        if min > max {
+            bail!("--min-concurrency ({min}) must not exceed --max-concurrency ({max})");
+        }
+        Ok(Self {
+            start: start.clamp(min, max),
+            min,
+            max,
+        })
+    }
+
+    pub fn max(&self) -> usize {
+        self.max
+    }
 }
 
 /// Adaptive concurrency limit: grows while requests succeed, shrinks on backpressure.
@@ -40,9 +63,7 @@ pub struct Permit {
 
 impl Limiter {
     pub fn new(bounds: Bounds, cut_interval: Duration) -> Arc<Self> {
-        let min = bounds.min.max(1);
-        let max = bounds.max.max(min);
-        let start = bounds.start.clamp(min, max);
+        let start = bounds.start;
         Arc::new(Self {
             semaphore: Semaphore::new(start),
             state: Mutex::new(State {
@@ -52,7 +73,7 @@ impl Limiter {
                 ceiling: None,
                 last_cut: None,
             }),
-            bounds: Bounds { start, min, max },
+            bounds,
             cut_interval,
             limit: AtomicUsize::new(start),
             generation: AtomicU64::new(0),
@@ -176,12 +197,53 @@ mod tests {
     use super::*;
 
     fn limiter(start: usize, min: usize, max: usize) -> Arc<Limiter> {
-        Limiter::new(Bounds { start, min, max }, Duration::ZERO)
+        Limiter::new(Bounds::new(start, min, max).unwrap(), Duration::ZERO)
     }
 
     fn succeed(limiter: &Limiter, count: usize) {
         for _ in 0..count {
             limiter.on_success();
+        }
+    }
+
+    #[test]
+    fn bounds_clamp_start_and_reject_inverted_limits() {
+        struct Case {
+            name: &'static str,
+            bounds: (usize, usize, usize),
+            expected: Option<usize>,
+        }
+        let cases = [
+            Case {
+                name: "start within limits",
+                bounds: (16, 4, 64),
+                expected: Some(16),
+            },
+            Case {
+                name: "start above max",
+                bounds: (128, 4, 64),
+                expected: Some(64),
+            },
+            Case {
+                name: "start below min",
+                bounds: (1, 4, 64),
+                expected: Some(4),
+            },
+            Case {
+                name: "min above max",
+                bounds: (16, 9, 8),
+                expected: None,
+            },
+            Case {
+                name: "zero min",
+                bounds: (16, 0, 8),
+                expected: None,
+            },
+        ];
+        for case in cases {
+            let (start, min, max) = case.bounds;
+            let actual = Bounds::new(start, min, max).ok().map(|bounds| bounds.start);
+            assert_eq!(actual, case.expected, "{}", case.name);
         }
     }
 
@@ -258,14 +320,7 @@ mod tests {
 
     #[test]
     fn failures_right_after_a_cut_do_not_cut_again() {
-        let limiter = Limiter::new(
-            Bounds {
-                start: 64,
-                min: 1,
-                max: 64,
-            },
-            Duration::from_secs(60),
-        );
+        let limiter = Limiter::new(Bounds::new(64, 1, 64).unwrap(), Duration::from_secs(60));
         for _ in 0..10 {
             limiter.on_backpressure(limiter.generation());
         }

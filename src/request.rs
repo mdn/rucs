@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
-use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use tokio::sync::Semaphore;
 
@@ -15,24 +15,60 @@ use crate::limiter::Limiter;
 use crate::stats::Stats;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Where and how requests are sent: the parts of `Config` that need parsing.
+pub(crate) struct Remote {
+    pub(crate) base_url: Url,
+    pub(crate) cache_control: Option<HeaderValue>,
+    client: Client,
+}
+
+impl Remote {
+    pub(crate) fn new(config: &Config) -> Result<Self> {
+        let base_url = Url::parse(&config.endpoint)
+            .with_context(|| format!("invalid endpoint {}", config.endpoint))?;
+        if base_url.cannot_be_a_base() {
+            bail!("endpoint {base_url} cannot be a base URL");
+        }
+        let cache_control = config
+            .cache_control
+            .as_deref()
+            .map(|value| {
+                HeaderValue::from_str(value)
+                    .with_context(|| format!("invalid --cache-control value {value:?}"))
+            })
+            .transpose()?;
+        let headers = HeaderMap::from_iter([(AUTHORIZATION, config.token.authorization()?)]);
+        // One connection per request: multiplexing over HTTP/2 caused frequent
+        // connection-level failures under load.
+        let client = Client::builder()
+            .http1_only()
+            .default_headers(headers)
+            .timeout(config.timeout)
+            .connect_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(config.concurrency.max())
+            .build()
+            .context("cannot build HTTP client")?;
+        Ok(Self {
+            base_url,
+            cache_control,
+            client,
+        })
+    }
+
+    /// Starts an authorized request.
+    pub(crate) fn request(&self, method: Method, url: Url) -> RequestBuilder {
+        self.client.request(method, url)
+    }
+}
+
 pub(crate) struct Shared {
     pub(crate) config: Config,
-    pub(crate) base_url: Url,
-    pub(crate) client: Client,
+    pub(crate) remote: Remote,
     pub(crate) limiter: Arc<Limiter>,
     pub(crate) stats: Arc<Stats>,
     pub(crate) cpu: Semaphore,
     pub(crate) conflicts: Conflicts,
     pub(crate) abort: AtomicBool,
-}
-
-impl Shared {
-    /// Starts an authorized request.
-    pub(crate) fn request(&self, method: Method, url: Url) -> RequestBuilder {
-        self.client
-            .request(method, url)
-            .bearer_auth(&self.config.token.0)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

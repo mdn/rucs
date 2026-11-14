@@ -57,11 +57,12 @@ async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
         let (path, compression, crc32c) = (path.to_owned(), config.compression, config.crc32c);
         tokio::task::spawn_blocking(move || prepare(&path, compression, crc32c)).await??
     };
-    let url = object_url(&shared.base_url, &config.bucket, &config.prefix, key)?;
+    let url = object_url(&shared.remote.base_url, &config.bucket, &config.prefix, key)?;
     let content_type = mime_guess::from_path(path).first_or_octet_stream();
 
     send(shared, Op::Put, key, || {
         let mut request = shared
+            .remote
             .request(Method::PUT, url.clone())
             .header(CONTENT_TYPE, content_type.as_ref())
             // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
@@ -73,7 +74,7 @@ async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
         if let Some(crc32c) = &payload.crc32c {
             request = request.header("x-goog-hash", format!("crc32c={crc32c}"));
         }
-        if let Some(cache_control) = &config.cache_control {
+        if let Some(cache_control) = &shared.remote.cache_control {
             request = request.header(CACHE_CONTROL, cache_control);
         }
         request

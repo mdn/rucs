@@ -227,11 +227,7 @@ fn config(source: &Path, endpoint: String) -> Config {
         cache_control: Some("public, max-age=3600".into()),
         compression: Compression::Gzip(6),
         crc32c: true,
-        concurrency: Bounds {
-            start: 64,
-            min: 2,
-            max: 128,
-        },
+        concurrency: Bounds::new(64, 2, 128).unwrap(),
         order: Order::Random,
         max_attempts: 10,
         backoff_base: Duration::from_millis(5),

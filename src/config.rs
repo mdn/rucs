@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use anyhow::{Context, Result};
+use reqwest::header::HeaderValue;
+
 use crate::limiter::Bounds;
 use crate::order::Order;
 
@@ -31,11 +34,21 @@ pub struct Obsolete {
 /// OAuth access token, kept out of `Debug` output.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct Token(pub(crate) String);
+pub struct Token(String);
 
 impl<T: Into<String>> From<T> for Token {
     fn from(token: T) -> Self {
         Self(token.into())
+    }
+}
+
+impl Token {
+    /// The `Authorization` header value, marked sensitive.
+    pub(crate) fn authorization(&self) -> Result<HeaderValue> {
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", self.0))
+            .context("access token is not a valid HTTP header value")?;
+        value.set_sensitive(true);
+        Ok(value)
     }
 }
 
