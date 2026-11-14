@@ -1,0 +1,11 @@
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Shared MDN workflows are consumed from their default branch.
+        "mdn/workflows/*": ref-pin
+        "*": hash-pin
+  dangerous-triggers:
+    ignore:
+      # Only calls the shared workflow, without checking out the pull request.
+      - auto-merge.yml

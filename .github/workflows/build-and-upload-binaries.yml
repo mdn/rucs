@@ -1,7 +1,6 @@
 name: build-and-upload-binaries
 
-permissions:
-  contents: write
+permissions: {}
 
 on:
   release:
@@ -9,6 +8,8 @@ on:
 
 jobs:
   upload-assets:
+    permissions:
+      contents: write # upload release assets
     strategy:
       matrix:
         include:
