@@ -98,16 +98,44 @@ impl Stats {
 }
 
 impl Summary {
+    /// The upload as counted so far; `deletion` and the other `phases` are left for `run`.
+    fn of_upload(stats: &Stats, limiter: &Limiter, sampler: &Sampler) -> Self {
+        let total = stats.snapshot();
+        let mut summary = Self {
+            files: total.files,
+            failed: stats.failed.load(Ordering::Relaxed),
+            raw_bytes: total.raw_bytes,
+            wire_bytes: total.wire_bytes,
+            retries: stats.retries.load(Ordering::Relaxed),
+            retry_causes: stats.retry_causes.lock().unwrap().clone(),
+            limit_decreases: limiter.decreases(),
+            final_limit: limiter.limit(),
+            peak_files_per_s: sampler.peak_files_per_s,
+            peak_wire_mb_per_s: sampler.peak_wire_mb_per_s,
+            elapsed: sampler.start.elapsed(),
+            deletion: None,
+            phases: PhaseTimes::default(),
+        };
+        // Runs shorter than one interval never produce a sample.
+        summary.peak_files_per_s = summary.peak_files_per_s.max(summary.files_per_s());
+        summary.peak_wire_mb_per_s = summary.peak_wire_mb_per_s.max(summary.wire_mb_per_s());
+        summary
+    }
+
+    fn per_second(&self, amount: f64) -> f64 {
+        amount / self.elapsed.as_secs_f64().max(f64::EPSILON)
+    }
+
     pub fn files_per_s(&self) -> f64 {
-        self.files as f64 / self.elapsed.as_secs_f64().max(f64::EPSILON)
+        self.per_second(self.files as f64)
     }
 
     pub fn wire_mb_per_s(&self) -> f64 {
-        self.wire_bytes as f64 / MB / self.elapsed.as_secs_f64().max(f64::EPSILON)
+        self.per_second(self.wire_bytes as f64 / MB)
     }
 
     pub fn raw_mb_per_s(&self) -> f64 {
-        self.raw_bytes as f64 / MB / self.elapsed.as_secs_f64().max(f64::EPSILON)
+        self.per_second(self.raw_bytes as f64 / MB)
     }
 }
 
@@ -181,36 +209,157 @@ impl std::fmt::Display for Summary {
     }
 }
 
+const CSV_HEADER: &str = "elapsed_s,files,files_per_s,wire_mb_per_s,raw_mb_per_s,concurrency_limit,in_flight,retries,limit_decreases,failed";
+
 /// Creates the CSV file and writes its header.
 pub fn create_csv(path: &Path) -> Result<BufWriter<File>> {
     let file = File::create(path)
         .with_context(|| format!("cannot create stats file {}", path.display()))?;
     let mut csv = BufWriter::new(file);
-    writeln!(
-        csv,
-        "elapsed_s,files,files_per_s,wire_mb_per_s,raw_mb_per_s,concurrency_limit,in_flight,retries,limit_decreases,failed"
-    )
-    .with_context(|| format!("cannot write stats file {}", path.display()))?;
+    writeln!(csv, "{CSV_HEADER}")
+        .with_context(|| format!("cannot write stats file {}", path.display()))?;
     Ok(csv)
 }
 
+/// Throughput over one reporting window, with the counters at its end.
+struct Sample {
+    elapsed_s: f64,
+    files: u64,
+    total_files: u64,
+    files_per_s: f64,
+    wire_mb_per_s: f64,
+    raw_mb_per_s: f64,
+    limit: usize,
+    in_flight: usize,
+    retries: u64,
+    decreases: u64,
+    failed: u64,
+}
+
+impl Sample {
+    /// A row matching `CSV_HEADER`.
+    fn csv_row(&self) -> String {
+        format!(
+            "{:.1},{},{:.1},{:.3},{:.3},{},{},{},{},{}",
+            self.elapsed_s,
+            self.files,
+            self.files_per_s,
+            self.wire_mb_per_s,
+            self.raw_mb_per_s,
+            self.limit,
+            self.in_flight,
+            self.retries,
+            self.decreases,
+            self.failed
+        )
+    }
+}
+
+impl std::fmt::Display for Sample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[{:6.0}s] {}/{} files | {:5.0} files/s | {:6.2} MB/s wire ({:6.2} MB/s raw) | in flight {}/{} | retries {} | decreases {} | failed {}",
+            self.elapsed_s,
+            self.files,
+            self.total_files,
+            self.files_per_s,
+            self.wire_mb_per_s,
+            self.raw_mb_per_s,
+            self.in_flight,
+            self.limit,
+            self.retries,
+            self.decreases,
+            self.failed
+        )
+    }
+}
+
+/// Turns the counters into one `Sample` per window and tracks the peak rates.
+struct Sampler {
+    start: Instant,
+    previous: Snapshot,
+    previous_at: Instant,
+    peak_files_per_s: f64,
+    peak_wire_mb_per_s: f64,
+}
+
+impl Sampler {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            previous: Snapshot::default(),
+            previous_at: start,
+            peak_files_per_s: 0.0,
+            peak_wire_mb_per_s: 0.0,
+        }
+    }
+
+    /// Time since the last sample.
+    fn window(&self, now: Instant) -> Duration {
+        now.duration_since(self.previous_at)
+    }
+
+    fn sample(&mut self, stats: &Stats, limiter: &Limiter, now: Instant) -> Sample {
+        let current = stats.snapshot();
+        let window = self.window(now).as_secs_f64();
+        let files_per_s = (current.files - self.previous.files) as f64 / window;
+        let wire_mb_per_s = (current.wire_bytes - self.previous.wire_bytes) as f64 / MB / window;
+        let raw_mb_per_s = (current.raw_bytes - self.previous.raw_bytes) as f64 / MB / window;
+        self.peak_files_per_s = self.peak_files_per_s.max(files_per_s);
+        self.peak_wire_mb_per_s = self.peak_wire_mb_per_s.max(wire_mb_per_s);
+        self.previous = current;
+        self.previous_at = now;
+        Sample {
+            elapsed_s: now.duration_since(self.start).as_secs_f64(),
+            files: current.files,
+            total_files: stats.total_files,
+            files_per_s,
+            wire_mb_per_s,
+            raw_mb_per_s,
+            limit: limiter.limit(),
+            in_flight: limiter.in_flight(),
+            retries: stats.retries.load(Ordering::Relaxed),
+            decreases: limiter.decreases(),
+            failed: stats.failed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// CSV output that reports a write error once and then stops, without failing the run.
+struct CsvLog(Option<BufWriter<File>>);
+
+impl CsvLog {
+    fn write(&mut self, sample: &Sample) {
+        if let Some(writer) = &mut self.0
+            && let Err(error) = writeln!(writer, "{}", sample.csv_row())
+        {
+            eprintln!("warning: cannot write stats file, stopping CSV output: {error}");
+            self.0 = None;
+        }
+    }
+
+    fn finish(self) {
+        if let Some(mut writer) = self.0
+            && let Err(error) = writer.flush()
+        {
+            eprintln!("warning: cannot write stats file: {error}");
+        }
+    }
+}
+
 /// Prints (and optionally writes as CSV) one throughput sample per interval until stopped.
-/// A CSV write error is reported once and stops the CSV output without failing the run.
 pub async fn report(
     stats: Arc<Stats>,
     limiter: Arc<Limiter>,
     interval: Duration,
-    mut csv: Option<BufWriter<File>>,
+    csv: Option<BufWriter<File>>,
     mut stop: oneshot::Receiver<()>,
 ) -> Summary {
-    let start = Instant::now();
+    let mut sampler = Sampler::new(Instant::now());
+    let mut csv = CsvLog(csv);
     let mut ticker = tokio::time::interval(interval);
     ticker.tick().await;
-
-    let mut previous = Snapshot::default();
-    let mut previous_at = start;
-    let mut peak_files_per_s = 0.0_f64;
-    let mut peak_wire_mb_per_s = 0.0_f64;
 
     loop {
         let stopping = tokio::select! {
@@ -218,74 +367,18 @@ pub async fn report(
             _ = &mut stop => true,
         };
         let now = Instant::now();
-        let current = stats.snapshot();
-        let window = now.duration_since(previous_at).as_secs_f64();
         // A final partial window is too short to give a meaningful rate.
-        if !stopping || window >= interval.as_secs_f64() / 2.0 {
-            let files_per_s = (current.files - previous.files) as f64 / window;
-            let wire_mb_per_s = (current.wire_bytes - previous.wire_bytes) as f64 / MB / window;
-            let raw_mb_per_s = (current.raw_bytes - previous.raw_bytes) as f64 / MB / window;
-            peak_files_per_s = peak_files_per_s.max(files_per_s);
-            peak_wire_mb_per_s = peak_wire_mb_per_s.max(wire_mb_per_s);
-
-            let elapsed = now.duration_since(start).as_secs_f64();
-            let retries = stats.retries.load(Ordering::Relaxed);
-            let failed = stats.failed.load(Ordering::Relaxed);
-            println!(
-                "[{elapsed:6.0}s] {}/{} files | {files_per_s:5.0} files/s | {wire_mb_per_s:6.2} MB/s wire ({raw_mb_per_s:6.2} MB/s raw) | in flight {}/{} | retries {retries} | decreases {} | failed {failed}",
-                current.files,
-                stats.total_files,
-                limiter.in_flight(),
-                limiter.limit(),
-                limiter.decreases(),
-            );
-            if let Some(writer) = csv.as_mut()
-                && let Err(error) = writeln!(
-                    writer,
-                    "{elapsed:.1},{},{files_per_s:.1},{wire_mb_per_s:.3},{raw_mb_per_s:.3},{},{},{retries},{},{failed}",
-                    current.files,
-                    limiter.limit(),
-                    limiter.in_flight(),
-                    limiter.decreases(),
-                )
-            {
-                eprintln!("warning: cannot write stats file, stopping CSV output: {error}");
-                csv = None;
-            }
+        if !stopping || sampler.window(now) >= interval / 2 {
+            let sample = sampler.sample(&stats, &limiter, now);
+            println!("{sample}");
+            csv.write(&sample);
         }
-        previous = current;
-        previous_at = now;
         if stopping {
             break;
         }
     }
-
-    if let Some(mut writer) = csv
-        && let Err(error) = writer.flush()
-    {
-        eprintln!("warning: cannot write stats file: {error}");
-    }
-
-    let total = stats.snapshot();
-    let mut summary = Summary {
-        files: total.files,
-        failed: stats.failed.load(Ordering::Relaxed),
-        raw_bytes: total.raw_bytes,
-        wire_bytes: total.wire_bytes,
-        retries: stats.retries.load(Ordering::Relaxed),
-        retry_causes: stats.retry_causes.lock().unwrap().clone(),
-        limit_decreases: limiter.decreases(),
-        final_limit: limiter.limit(),
-        peak_files_per_s,
-        peak_wire_mb_per_s,
-        elapsed: start.elapsed(),
-        deletion: None,
-        phases: PhaseTimes::default(),
-    };
-    // Runs shorter than one interval never produce a sample.
-    summary.peak_files_per_s = summary.peak_files_per_s.max(summary.files_per_s());
-    summary.peak_wire_mb_per_s = summary.peak_wire_mb_per_s.max(summary.wire_mb_per_s());
-    summary
+    csv.finish();
+    Summary::of_upload(&stats, &limiter, &sampler)
 }
 
 #[cfg(test)]
