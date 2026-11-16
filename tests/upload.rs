@@ -53,6 +53,8 @@ struct Bucket {
     /// After the last listing page, deleted.
     remove_after_list: Mutex<Vec<String>>,
     deletes: AtomicUsize,
+    reject_lists_with: Option<StatusCode>,
+    reject_deletes_with: Option<StatusCode>,
 }
 
 impl Bucket {
@@ -143,6 +145,9 @@ async fn list_objects(
     UrlPath(_bucket): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    if let Some(status) = bucket.reject_lists_with {
+        return status.into_response();
+    }
     let prefix = query.get("prefix").cloned().unwrap_or_default();
     let requested = query
         .get("maxResults")
@@ -192,6 +197,9 @@ async fn delete_object(
     headers: HeaderMap,
 ) -> Response {
     bucket.deletes.fetch_add(1, Ordering::SeqCst);
+    if let Some(status) = bucket.reject_deletes_with {
+        return status.into_response();
+    }
     let mut objects = bucket.objects.lock().unwrap();
     let Some(object) = objects.get(&key) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -268,7 +276,8 @@ async fn uploads_tree_with_metadata() {
     let source = tempfile::tempdir().unwrap();
     write_files(source.path(), 50);
     std::fs::write(source.path().join("logo.png"), [0x89, b'P', b'N', b'G']).unwrap();
-    let stats_file = source.path().with_extension("csv");
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_file = stats_dir.path().join("stats.csv");
 
     let bucket = Arc::new(Bucket::default());
     let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
@@ -309,7 +318,6 @@ async fn uploads_tree_with_metadata() {
     }
 
     let csv = std::fs::read_to_string(&stats_file).unwrap();
-    std::fs::remove_file(&stats_file).unwrap();
     assert!(csv.starts_with("elapsed_s,files,files_per_s,wire_mb_per_s,raw_mb_per_s,"));
 }
 
@@ -341,6 +349,24 @@ async fn uploads_every_file_in_every_order() {
         );
         assert_eq!(bucket.keys(), expected, "{order:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stays_within_max_concurrency() {
+    let source = tempfile::tempdir().unwrap();
+    write_files(source.path(), 300);
+
+    let bucket = Arc::new(Bucket::default());
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.concurrency = Bounds::new(4, 2, 8).unwrap();
+    let summary = run(config).await.unwrap();
+
+    assert_eq!(summary.upload.files, 300);
+    let peak = bucket.peak_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (2..=8).contains(&peak),
+        "peak of {peak} concurrent requests"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -638,6 +664,15 @@ const STALE: [&str; 5] = [
     "deployments/10/unrelated.txt",
 ];
 
+/// `STALE` after uploading one page, sorted.
+const STALE_AND_UPLOADED: [&str; 5] = [
+    "deployments/1/en-us/docs/page 0/index.html",
+    "deployments/1/old/index.html",
+    "deployments/1/static-other/x.js",
+    "deployments/1/static/old.js",
+    "deployments/10/unrelated.txt",
+];
+
 fn obsolete(keep: &[&str], dry_run: bool) -> Obsolete {
     Obsolete {
         keep: keep.iter().map(|kept| (*kept).to_owned()).collect(),
@@ -671,6 +706,22 @@ async fn deletes_obsolete_objects_except_kept_prefixes() {
             },
         },
         Case {
+            name: "keep static without trailing slash",
+            obsolete: obsolete(&["static"], false),
+            remaining: vec![
+                "deployments/1/en-us/docs/page 0/index.html",
+                "deployments/1/en-us/docs/page 1/index.html",
+                "deployments/1/en-us/docs/page 2/index.html",
+                "deployments/1/static/old.js",
+                "deployments/10/unrelated.txt",
+            ],
+            deletion: Deletion {
+                found: 2,
+                deleted: 2,
+                ..Deletion::default()
+            },
+        },
+        Case {
             name: "nothing kept",
             obsolete: obsolete(&[], false),
             remaining: vec![
@@ -687,7 +738,7 @@ async fn deletes_obsolete_objects_except_kept_prefixes() {
         },
         Case {
             name: "dry run",
-            obsolete: obsolete(&["static"], true),
+            obsolete: obsolete(&["static/"], true),
             remaining: vec![
                 "deployments/1/en-us/docs/page 0/index.html",
                 "deployments/1/en-us/docs/page 1/index.html",
@@ -773,4 +824,71 @@ async fn deletes_nothing_when_an_upload_fails() {
 
     assert_eq!(bucket.keys().len(), STALE.len());
     assert_eq!(bucket.deletes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fails_when_listing_or_deleting_fails() {
+    struct Case {
+        name: &'static str,
+        bucket: Bucket,
+        expected: &'static str,
+        /// `None` when the run is aborted, which leaves some deletions unsent.
+        deletes: Option<usize>,
+    }
+    let cases = [
+        Case {
+            name: "listing forbidden",
+            bucket: Bucket {
+                reject_lists_with: Some(StatusCode::FORBIDDEN),
+                ..Default::default()
+            },
+            expected: "cannot list objects: 403 Forbidden",
+            deletes: Some(0),
+        },
+        Case {
+            name: "listing unavailable",
+            bucket: Bucket {
+                reject_lists_with: Some(StatusCode::SERVICE_UNAVAILABLE),
+                ..Default::default()
+            },
+            expected: "cannot list objects: gave up after 3 attempts: 503 Service Unavailable",
+            deletes: Some(0),
+        },
+        Case {
+            name: "deleting forbidden",
+            bucket: Bucket {
+                reject_deletes_with: Some(StatusCode::FORBIDDEN),
+                ..Default::default()
+            },
+            expected: "of 3 deletions failed",
+            deletes: None,
+        },
+        Case {
+            name: "deleting unavailable",
+            bucket: Bucket {
+                reject_deletes_with: Some(StatusCode::SERVICE_UNAVAILABLE),
+                ..Default::default()
+            },
+            expected: "3 of 3 deletions failed",
+            deletes: Some(9),
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_files(source.path(), 1);
+        let bucket = Arc::new(case.bucket);
+        bucket.seed(&STALE);
+        let endpoint = serve(Arc::clone(&bucket)).await;
+        let mut config = deleting(source.path(), endpoint, obsolete(&[], false));
+        config.max_attempts = 3;
+
+        let error = format!("{:#}", run(config).await.unwrap_err());
+
+        assert!(error.contains(case.expected), "{}: {error}", case.name);
+        assert_eq!(bucket.keys(), STALE_AND_UPLOADED, "{}", case.name);
+        if let Some(deletes) = case.deletes {
+            let actual = bucket.deletes.load(Ordering::SeqCst);
+            assert_eq!(actual, deletes, "{}", case.name);
+        }
+    }
 }

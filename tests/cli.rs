@@ -3,10 +3,11 @@ use std::path::Path;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 
+use axum::Json;
 use axum::Router;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::put;
+use axum::routing::{get, put};
 use tokio::process::Command;
 
 #[derive(Default)]
@@ -29,9 +30,27 @@ async fn put_object(
     StatusCode::OK
 }
 
+async fn list_objects(State(bucket): State<Arc<Bucket>>) -> Json<serde_json::Value> {
+    let objects = bucket.objects.lock().unwrap();
+    let items: Vec<_> = objects
+        .keys()
+        .map(|name| serde_json::json!({"name": name, "generation": "1"}))
+        .collect();
+    Json(serde_json::json!({"items": items}))
+}
+
+async fn delete_object(
+    State(bucket): State<Arc<Bucket>>,
+    UrlPath((_bucket, key)): UrlPath<(String, String)>,
+) -> StatusCode {
+    bucket.objects.lock().unwrap().remove(&key);
+    StatusCode::NO_CONTENT
+}
+
 async fn serve(bucket: Arc<Bucket>) -> String {
     let app = Router::new()
-        .route("/{bucket}/{*key}", put(put_object))
+        .route("/storage/v1/b/{bucket}/o", get(list_objects))
+        .route("/{bucket}/{*key}", put(put_object).delete(delete_object))
         .with_state(bucket);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -105,6 +124,69 @@ async fn exits_1_when_uploads_are_rejected() {
     assert!(stderr.contains("error: "), "{stderr}");
     assert!(stderr.contains("403 Forbidden"), "{stderr}");
     assert!(!stderr.contains("secret"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_obsolete_objects_unless_kept_or_dry_run() {
+    struct Case {
+        name: &'static str,
+        args: &'static [&'static str],
+        stderr: &'static str,
+        stdout: &'static str,
+        remaining: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            name: "delete",
+            args: &["--delete-obsolete", "--keep", "static"],
+            stderr: "deleting 1 obsolete objects under deployments/1/",
+            stdout: "obsolete: 1 found",
+            remaining: &[
+                "deployments/1/docs/index.html",
+                "deployments/1/robots.txt",
+                "deployments/1/static/kept.js",
+            ],
+        },
+        Case {
+            name: "dry run",
+            args: &["--delete-obsolete", "--dry-run"],
+            stderr: "would delete 2 obsolete objects under deployments/1/",
+            stdout: "none deleted (dry run)",
+            remaining: &[
+                "deployments/1/docs/index.html",
+                "deployments/1/old.txt",
+                "deployments/1/robots.txt",
+                "deployments/1/static/kept.js",
+            ],
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_source(source.path());
+        let bucket = Arc::new(Bucket::default());
+        for key in ["deployments/1/old.txt", "deployments/1/static/kept.js"] {
+            let mut objects = bucket.objects.lock().unwrap();
+            objects.insert(key.to_owned(), String::new());
+        }
+        let endpoint = serve(Arc::clone(&bucket)).await;
+
+        let output = rucs()
+            .arg(source.path())
+            .args(["gs://bucket/deployments/1", "--token", "secret"])
+            .args(["--endpoint", &endpoint])
+            .args(case.args)
+            .output()
+            .await
+            .unwrap();
+
+        let (code, stdout, stderr) = text(&output);
+        assert_eq!(code, Some(0), "{}: {stderr}", case.name);
+        assert!(stderr.contains(case.stderr), "{}: {stderr}", case.name);
+        assert!(stdout.contains(case.stdout), "{}: {stdout}", case.name);
+        let objects = bucket.objects.lock().unwrap();
+        let remaining: Vec<_> = objects.keys().map(String::as_str).collect();
+        assert_eq!(remaining, case.remaining, "{}", case.name);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
