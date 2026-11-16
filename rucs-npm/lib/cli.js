@@ -22,18 +22,18 @@ const forwarders = forwarded.map((signal) => {
 });
 
 child.on("exit", (code, signal) => {
-  if (signal) {
-    // Remove forwarders so re-raising terminates the wrapper instead.
-    for (const [name, handler] of forwarders) {
-      process.off(name, handler);
-    }
-    try {
-      process.kill(process.pid, signal);
-    } catch {
-      // Reflect signal code in exit code.
-      const signalCode = os.constants?.signals?.[signal] ?? 0;
-      process.exit(128 + signalCode);
-    }
+  if (!signal) {
+    process.exit(code ?? 0);
   }
-  process.exit(code ?? 0);
+  // Remove forwarders so re-raising terminates the wrapper instead.
+  for (const [name, handler] of forwarders) {
+    process.off(name, handler);
+  }
+  try {
+    process.kill(process.pid, signal);
+  } catch {
+    // Fall through to the exit code.
+  }
+  // Still alive: reflect the signal in the exit code instead.
+  process.exit(128 + (os.constants.signals[signal] ?? 0));
 });

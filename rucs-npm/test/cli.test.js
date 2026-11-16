@@ -29,6 +29,18 @@ test("forwards the exit code", () => {
   assert.equal(run(["-e", "process.exit(3)"]).status, 3);
 });
 
+test(
+  "reflects a signal that ended the binary",
+  { skip: process.platform === "win32" },
+  () => {
+    const { status, signal } = run([
+      "-e",
+      'process.kill(process.pid, "SIGTERM")',
+    ]);
+    assert.ok(signal === "SIGTERM" || status === 143, `${signal} ${status}`);
+  },
+);
+
 test("reports a binary that cannot be run", () => {
   const missing = join(import.meta.dirname, "missing-binary");
   const { status, stderr } = run([], { RUCS_BINARY_PATH: missing });
