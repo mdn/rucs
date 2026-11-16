@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 
-use crate::config::Obsolete;
+use crate::config::{Obsolete, Prefix};
 use crate::request::{Op, Shared, object_url, send};
 use crate::stats::PhaseTimes;
 use crate::tasks::run_all;
@@ -103,14 +103,15 @@ async fn delete_object(shared: &Shared, name: &str, generation: &str) -> Result<
     })
 }
 
-/// Deletes the objects under the destination that `expected` (the uploaded keys) and `options.keep` do not cover.
+/// Deletes the objects under `prefix` that `expected` (the uploaded keys) and `options.keep` do not cover.
 pub(crate) async fn delete_obsolete(
     shared: &Arc<Shared>,
+    prefix: &Prefix,
     options: &Obsolete,
     expected: &HashSet<String>,
     times: &mut PhaseTimes,
 ) -> Result<Deletion> {
-    let prefix = format!("{}/", shared.config.prefix);
+    let prefix = format!("{}/", prefix.as_str());
     let keep: Vec<&str> = options
         .keep
         .iter()

@@ -7,7 +7,7 @@ use clap::Parser;
 use clap::builder::RangedU64ValueParser;
 use rucs::limiter::Bounds;
 use rucs::order::Order;
-use rucs::{Compression, Config, DEFAULT_ENDPOINT, Obsolete, run};
+use rucs::{Compression, Config, DEFAULT_ENDPOINT, Obsolete, Prefix, Scope, run};
 
 /// Upload a directory to Cloud Storage, adapting concurrency to API backpressure.
 #[derive(Parser)]
@@ -99,7 +99,8 @@ fn non_empty(value: &str) -> Result<String, String> {
     }
 }
 
-fn parse_destination(destination: &str) -> Result<(String, String)> {
+/// Splits `gs://<bucket>[/<prefix>]`; no prefix means the whole bucket.
+fn parse_destination(destination: &str) -> Result<(String, Option<Prefix>)> {
     let Some(rest) = destination.strip_prefix("gs://") else {
         bail!("destination must start with gs://");
     };
@@ -107,16 +108,11 @@ fn parse_destination(destination: &str) -> Result<(String, String)> {
     if bucket.is_empty() {
         bail!("destination has no bucket");
     }
-    let prefix = prefix.trim_matches('/');
-    // Uploads and the listing for --delete-obsolete would resolve these differently.
-    if !prefix.is_empty()
-        && prefix
-            .split('/')
-            .any(|segment| matches!(segment, "" | "." | ".."))
-    {
-        bail!("destination prefix must not contain empty, `.` or `..` segments");
-    }
-    Ok((bucket.to_owned(), prefix.to_owned()))
+    let prefix = match prefix.trim_matches('/') {
+        "" => None,
+        prefix => Some(Prefix::new(prefix)?),
+    };
+    Ok((bucket.to_owned(), prefix))
 }
 
 fn compression(cli: &Cli) -> Compression {
@@ -152,37 +148,53 @@ async fn gcloud_token() -> Result<String> {
     Ok(token)
 }
 
+impl Cli {
+    /// Validates the arguments before falling back to `gcloud` for the token.
+    async fn into_config(self) -> Result<Config> {
+        let compression = compression(&self);
+        let (bucket, prefix) = parse_destination(&self.destination)?;
+        let scope = match (prefix, self.delete_obsolete) {
+            (Some(prefix), delete_obsolete) => Scope::Prefix {
+                prefix,
+                delete_obsolete: delete_obsolete.then_some(Obsolete {
+                    keep: self.keep,
+                    dry_run: self.dry_run,
+                }),
+            },
+            (None, false) => Scope::Bucket,
+            (None, true) => {
+                bail!("--delete-obsolete needs a destination prefix, not a whole bucket")
+            }
+        };
+        let concurrency =
+            Bounds::new(self.concurrency, self.min_concurrency, self.max_concurrency)?;
+        let token = match self.token.filter(|token| !token.trim().is_empty()) {
+            Some(token) => token,
+            None => gcloud_token().await?,
+        };
+        Ok(Config {
+            source: self.source,
+            bucket,
+            scope,
+            endpoint: self.endpoint,
+            token: token.into(),
+            cache_control: self.cache_control,
+            compression,
+            crc32c: !self.no_crc32c,
+            concurrency,
+            order: self.order,
+            max_attempts: self.max_attempts,
+            backoff_base: Duration::from_millis(500),
+            timeout: Duration::from_secs(self.timeout),
+            stats_interval: Duration::from_secs(self.stats_interval),
+            stats_file: self.stats_file,
+        })
+    }
+}
+
 async fn main_inner() -> Result<()> {
-    let cli = Cli::parse();
-    let compression = compression(&cli);
-    let (bucket, prefix) = parse_destination(&cli.destination)?;
-    let concurrency = Bounds::new(cli.concurrency, cli.min_concurrency, cli.max_concurrency)?;
-    let token = match cli.token.filter(|token| !token.trim().is_empty()) {
-        Some(token) => token,
-        None => gcloud_token().await?,
-    };
-    let summary = run(Config {
-        source: cli.source,
-        bucket,
-        prefix,
-        endpoint: cli.endpoint,
-        token: token.into(),
-        cache_control: cli.cache_control,
-        compression,
-        crc32c: !cli.no_crc32c,
-        concurrency,
-        order: cli.order,
-        max_attempts: cli.max_attempts,
-        backoff_base: Duration::from_millis(500),
-        timeout: Duration::from_secs(cli.timeout),
-        stats_interval: Duration::from_secs(cli.stats_interval),
-        stats_file: cli.stats_file,
-        delete_obsolete: cli.delete_obsolete.then_some(Obsolete {
-            keep: cli.keep,
-            dry_run: cli.dry_run,
-        }),
-    })
-    .await?;
+    let config = Cli::parse().into_config().await?;
+    let summary = run(config).await?;
     println!("{summary}");
     Ok(())
 }
@@ -250,10 +262,10 @@ mod tests {
         ];
         for case in cases {
             let actual = parse_destination(case.destination).ok();
-            let expected = case
-                .expected
-                .map(|(bucket, prefix)| (bucket.to_owned(), prefix.to_owned()));
-            assert_eq!(actual, expected, "{}", case.destination);
+            let actual = actual.as_ref().map(|(bucket, prefix)| {
+                (bucket.as_str(), prefix.as_ref().map_or("", Prefix::as_str))
+            });
+            assert_eq!(actual, case.expected, "{}", case.destination);
         }
     }
 

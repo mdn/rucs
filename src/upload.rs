@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use crate::files::Found;
 use crate::payload::prepare;
 use crate::request::{Op, Shared, object_url, send};
-use crate::stats::{self, Summary};
+use crate::stats::{self, PhaseTimes, Summary, UploadTotals};
 use crate::tasks::run_all;
 
 /// Uploads `files` while reporting throughput, and fails if any upload failed.
@@ -21,7 +21,7 @@ pub(crate) async fn upload_all(
     files: Vec<Found>,
     csv: Option<BufWriter<File>>,
     collected_in: Duration,
-) -> Result<Summary> {
+) -> Result<UploadTotals> {
     let (stop, stopped) = oneshot::channel();
     let reporter = tokio::spawn(stats::report(
         Arc::clone(&shared.stats),
@@ -41,13 +41,22 @@ pub(crate) async fn upload_all(
     .await;
 
     let _ = stop.send(());
-    let mut summary = reporter.await?;
-    summary.phases.collect = collected_in;
+    let upload = reporter.await?;
     let total = shared.stats.total_files;
-    finished
-        .into_result(|failed| format!("{failed} of {total} uploads failed"))
-        .map_err(|error| anyhow!("{error}\n\n{summary}"))?;
-    Ok(summary)
+    match finished.into_result(|failed| format!("{failed} of {total} uploads failed")) {
+        Ok(_) => Ok(upload),
+        Err(error) => {
+            let summary = Summary {
+                upload,
+                deletion: None,
+                phases: PhaseTimes {
+                    collect: collected_in,
+                    ..PhaseTimes::default()
+                },
+            };
+            Err(anyhow!("{error}\n\n{summary}"))
+        }
+    }
 }
 
 async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
@@ -57,7 +66,12 @@ async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
         let (path, compression, crc32c) = (path.to_owned(), config.compression, config.crc32c);
         tokio::task::spawn_blocking(move || prepare(&path, compression, crc32c)).await??
     };
-    let url = object_url(&shared.remote.base_url, &config.bucket, &config.prefix, key)?;
+    let url = object_url(
+        &shared.remote.base_url,
+        &config.bucket,
+        config.prefix(),
+        key,
+    )?;
     let content_type = mime_guess::from_path(path).first_or_octet_stream();
 
     send(shared, Op::Put, key, || {

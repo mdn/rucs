@@ -31,7 +31,7 @@ struct Snapshot {
     wire_bytes: u64,
 }
 
-/// Durations of the phases around the upload, which `Summary::elapsed` excludes.
+/// Durations of the phases around the upload, which `UploadTotals::elapsed` excludes.
 #[derive(Clone, Debug, Default)]
 pub struct PhaseTimes {
     /// Walking the source and preparing the file list.
@@ -42,8 +42,9 @@ pub struct PhaseTimes {
     pub delete: Duration,
 }
 
+/// The upload as counted when it ended.
 #[derive(Debug)]
-pub struct Summary {
+pub struct UploadTotals {
     pub files: u64,
     pub failed: u64,
     pub raw_bytes: u64,
@@ -55,9 +56,12 @@ pub struct Summary {
     pub peak_files_per_s: f64,
     pub peak_wire_mb_per_s: f64,
     pub elapsed: Duration,
-    /// Set by `run` after the obsolete objects were handled.
+}
+
+#[derive(Debug)]
+pub struct Summary {
+    pub upload: UploadTotals,
     pub deletion: Option<crate::Deletion>,
-    /// Set by `run`.
     pub phases: PhaseTimes,
 }
 
@@ -97,11 +101,10 @@ impl Stats {
     }
 }
 
-impl Summary {
-    /// The upload as counted so far; `deletion` and the other `phases` are left for `run`.
-    fn of_upload(stats: &Stats, limiter: &Limiter, sampler: &Sampler) -> Self {
+impl UploadTotals {
+    fn new(stats: &Stats, limiter: &Limiter, sampler: &Sampler) -> Self {
         let total = stats.snapshot();
-        let mut summary = Self {
+        let mut totals = Self {
             files: total.files,
             failed: stats.failed.load(Ordering::Relaxed),
             raw_bytes: total.raw_bytes,
@@ -113,13 +116,11 @@ impl Summary {
             peak_files_per_s: sampler.peak_files_per_s,
             peak_wire_mb_per_s: sampler.peak_wire_mb_per_s,
             elapsed: sampler.start.elapsed(),
-            deletion: None,
-            phases: PhaseTimes::default(),
         };
         // Runs shorter than one interval never produce a sample.
-        summary.peak_files_per_s = summary.peak_files_per_s.max(summary.files_per_s());
-        summary.peak_wire_mb_per_s = summary.peak_wire_mb_per_s.max(summary.wire_mb_per_s());
-        summary
+        totals.peak_files_per_s = totals.peak_files_per_s.max(totals.files_per_s());
+        totals.peak_wire_mb_per_s = totals.peak_wire_mb_per_s.max(totals.wire_mb_per_s());
+        totals
     }
 
     fn per_second(&self, amount: f64) -> f64 {
@@ -141,24 +142,25 @@ impl Summary {
 
 impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let upload = &self.upload;
         writeln!(
             f,
             "Uploaded {} files ({} failed) in {:.1}s",
-            self.files,
-            self.failed,
-            self.elapsed.as_secs_f64()
+            upload.files,
+            upload.failed,
+            upload.elapsed.as_secs_f64()
         )?;
         writeln!(
             f,
             "  average: {:.0} files/s, {:.2} MB/s on the wire ({:.2} MB/s uncompressed)",
-            self.files_per_s(),
-            self.wire_mb_per_s(),
-            self.raw_mb_per_s()
+            upload.files_per_s(),
+            upload.wire_mb_per_s(),
+            upload.raw_mb_per_s()
         )?;
         writeln!(
             f,
             "  peak:    {:.0} files/s, {:.2} MB/s on the wire",
-            self.peak_files_per_s, self.peak_wire_mb_per_s
+            upload.peak_files_per_s, upload.peak_wire_mb_per_s
         )?;
         writeln!(
             f,
@@ -168,16 +170,16 @@ impl std::fmt::Display for Summary {
         writeln!(
             f,
             "  total:   {:.1} MB on the wire, {:.1} MB uncompressed",
-            self.wire_bytes as f64 / MB,
-            self.raw_bytes as f64 / MB
+            upload.wire_bytes as f64 / MB,
+            upload.raw_bytes as f64 / MB
         )?;
         write!(
             f,
             "  retries: {}, concurrency decreases: {}, final concurrency limit: {}",
-            self.retries, self.limit_decreases, self.final_limit
+            upload.retries, upload.limit_decreases, upload.final_limit
         )?;
-        if !self.retry_causes.is_empty() {
-            let causes = self
+        if !upload.retry_causes.is_empty() {
+            let causes = upload
                 .retry_causes
                 .iter()
                 .map(|(cause, count)| format!("{cause} x{count}"))
@@ -355,7 +357,7 @@ pub async fn report(
     interval: Duration,
     csv: Option<BufWriter<File>>,
     mut stop: oneshot::Receiver<()>,
-) -> Summary {
+) -> UploadTotals {
     let mut sampler = Sampler::new(Instant::now());
     let mut csv = CsvLog(csv);
     let mut ticker = tokio::time::interval(interval);
@@ -378,7 +380,7 @@ pub async fn report(
         }
     }
     csv.finish();
-    Summary::of_upload(&stats, &limiter, &sampler)
+    UploadTotals::new(&stats, &limiter, &sampler)
 }
 
 #[cfg(test)]
@@ -388,17 +390,19 @@ mod tests {
 
     fn summary(deletion: Option<Deletion>) -> Summary {
         Summary {
-            files: 10,
-            failed: 0,
-            raw_bytes: 0,
-            wire_bytes: 0,
-            retries: 0,
-            retry_causes: BTreeMap::new(),
-            limit_decreases: 0,
-            final_limit: 8,
-            peak_files_per_s: 0.0,
-            peak_wire_mb_per_s: 0.0,
-            elapsed: Duration::from_secs(2),
+            upload: UploadTotals {
+                files: 10,
+                failed: 0,
+                raw_bytes: 0,
+                wire_bytes: 0,
+                retries: 0,
+                retry_causes: BTreeMap::new(),
+                limit_decreases: 0,
+                final_limit: 8,
+                peak_files_per_s: 0.0,
+                peak_wire_mb_per_s: 0.0,
+                elapsed: Duration::from_secs(2),
+            },
             deletion,
             phases: PhaseTimes {
                 collect: Duration::from_millis(2500),

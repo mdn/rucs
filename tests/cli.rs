@@ -135,6 +135,18 @@ async fn rejects_invalid_arguments_before_uploading() {
             stderr: "destination prefix must not contain",
         },
         Case {
+            name: "obsolete objects of a whole bucket",
+            args: &[
+                "dir",
+                "gs://bucket",
+                "--token",
+                "secret",
+                "--delete-obsolete",
+            ],
+            code: 1,
+            stderr: "--delete-obsolete needs a destination prefix",
+        },
+        Case {
             name: "inverted concurrency bounds",
             args: &[
                 "dir",

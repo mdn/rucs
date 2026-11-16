@@ -17,7 +17,7 @@ use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
 use rucs::limiter::Bounds;
 use rucs::order::Order;
-use rucs::{Compression, Config, Deletion, Obsolete, run};
+use rucs::{Compression, Config, Deletion, Obsolete, Prefix, Scope, run};
 
 const MAX_THROTTLES_PER_OBJECT: usize = 3;
 
@@ -221,7 +221,10 @@ fn config(source: &Path, endpoint: String) -> Config {
     Config {
         source: source.to_owned(),
         bucket: "bucket".into(),
-        prefix: "deployments/1".into(),
+        scope: Scope::Prefix {
+            prefix: Prefix::new("deployments/1").unwrap(),
+            delete_obsolete: None,
+        },
         endpoint,
         token: "token".into(),
         cache_control: Some("public, max-age=3600".into()),
@@ -234,8 +237,18 @@ fn config(source: &Path, endpoint: String) -> Config {
         timeout: Duration::from_secs(10),
         stats_interval: Duration::from_millis(100),
         stats_file: None,
-        delete_obsolete: None,
     }
+}
+
+fn deleting(source: &Path, endpoint: String, obsolete: Obsolete) -> Config {
+    let mut config = config(source, endpoint);
+    if let Scope::Prefix {
+        delete_obsolete, ..
+    } = &mut config.scope
+    {
+        *delete_obsolete = Some(obsolete);
+    }
+    config
 }
 
 fn write_files(root: &Path, count: usize) {
@@ -262,10 +275,10 @@ async fn uploads_tree_with_metadata() {
     config.stats_file = Some(stats_file.clone());
     let summary = run(config).await.unwrap();
 
-    assert_eq!(summary.files, 51);
-    assert_eq!(summary.failed, 0);
-    assert_eq!(summary.retries, 0);
-    assert!(summary.wire_bytes < summary.raw_bytes);
+    assert_eq!(summary.upload.files, 51);
+    assert_eq!(summary.upload.failed, 0);
+    assert_eq!(summary.upload.retries, 0);
+    assert!(summary.upload.wire_bytes < summary.upload.raw_bytes);
 
     let objects = bucket.objects.lock().unwrap();
     assert_eq!(objects.len(), 51);
@@ -321,7 +334,11 @@ async fn uploads_every_file_in_every_order() {
         let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
         config.order = order;
         let summary = run(config).await.unwrap();
-        assert_eq!((summary.files, summary.failed), (100, 0), "{order:?}");
+        assert_eq!(
+            (summary.upload.files, summary.upload.failed),
+            (100, 0),
+            "{order:?}"
+        );
         assert_eq!(bucket.keys(), expected, "{order:?}");
     }
 }
@@ -340,12 +357,21 @@ async fn backs_off_and_completes_when_throttled() {
         .await
         .unwrap();
 
-    assert_eq!(summary.files, 600);
-    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.upload.files, 600);
+    assert_eq!(summary.upload.failed, 0);
     assert_eq!(bucket.objects.lock().unwrap().len(), 600);
-    assert_eq!(summary.retries, 600 * MAX_THROTTLES_PER_OBJECT as u64);
-    assert_eq!(summary.retry_causes.get("429"), Some(&summary.retries));
-    assert!(summary.limit_decreases > 0, "expected the limit to drop");
+    assert_eq!(
+        summary.upload.retries,
+        600 * MAX_THROTTLES_PER_OBJECT as u64
+    );
+    assert_eq!(
+        summary.upload.retry_causes.get("429"),
+        Some(&summary.upload.retries)
+    );
+    assert!(
+        summary.upload.limit_decreases > 0,
+        "expected the limit to drop"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -428,7 +454,7 @@ async fn uploads_symlinked_files() {
     config.compression = Compression::None;
     let summary = run(config).await.unwrap();
 
-    assert_eq!(summary.files, 1);
+    assert_eq!(summary.upload.files, 1);
     let objects = bucket.objects.lock().unwrap();
     assert_eq!(&objects["deployments/1/link.txt"].body[..], b"linked");
 }
@@ -475,8 +501,8 @@ async fn retries_after_zero_retry_after() {
         .await
         .unwrap();
 
-    assert_eq!(summary.files, 20);
-    assert_eq!(summary.retry_causes.get("429"), Some(&20));
+    assert_eq!(summary.upload.files, 20);
+    assert_eq!(summary.upload.retry_causes.get("429"), Some(&20));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -508,17 +534,18 @@ async fn cuts_concurrency_only_on_backpressure() {
             .unwrap();
 
         let cause = case.status.as_u16().to_string();
-        assert_eq!(summary.files, 20, "{cause}");
-        assert_eq!(summary.retries, 20, "{cause}");
+        assert_eq!(summary.upload.files, 20, "{cause}");
+        assert_eq!(summary.upload.retries, 20, "{cause}");
         assert!(
             summary
+                .upload
                 .retry_causes
                 .keys()
                 .all(|key| key.starts_with(&cause)),
             "{cause}: {:?}",
-            summary.retry_causes
+            summary.upload.retry_causes
         );
-        assert_eq!(summary.limit_decreases > 0, case.cuts, "{cause}");
+        assert_eq!(summary.upload.limit_decreases > 0, case.cuts, "{cause}");
     }
 }
 
@@ -686,8 +713,8 @@ async fn deletes_obsolete_objects_except_kept_prefixes() {
             ..Default::default()
         });
         bucket.seed(&STALE);
-        let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
-        config.delete_obsolete = Some(case.obsolete);
+        let endpoint = serve(Arc::clone(&bucket)).await;
+        let config = deleting(source.path(), endpoint, case.obsolete);
 
         let summary = run(config).await.unwrap();
 
@@ -704,8 +731,8 @@ async fn leaves_objects_replaced_after_listing() {
     bucket.seed(&STALE);
     *bucket.replace_after_list.lock().unwrap() = vec!["deployments/1/old/index.html".into()];
     *bucket.remove_after_list.lock().unwrap() = vec!["deployments/1/static/old.js".into()];
-    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
-    config.delete_obsolete = Some(obsolete(&[], false));
+    let endpoint = serve(Arc::clone(&bucket)).await;
+    let config = deleting(source.path(), endpoint, obsolete(&[], false));
 
     let summary = run(config).await.unwrap();
 
@@ -739,31 +766,11 @@ async fn deletes_nothing_when_an_upload_fails() {
         ..Default::default()
     });
     bucket.seed(&STALE);
-    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
-    config.delete_obsolete = Some(obsolete(&[], false));
+    let endpoint = serve(Arc::clone(&bucket)).await;
+    let config = deleting(source.path(), endpoint, obsolete(&[], false));
 
     run(config).await.unwrap_err();
 
     assert_eq!(bucket.keys().len(), STALE.len());
     assert_eq!(bucket.deletes.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn refuses_to_delete_across_a_whole_bucket() {
-    let source = tempfile::tempdir().unwrap();
-    write_files(source.path(), 3);
-    let bucket = Arc::new(Bucket::default());
-    bucket.seed(&["other/file.txt"]);
-    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
-    config.prefix = String::new();
-    config.delete_obsolete = Some(obsolete(&[], false));
-
-    let error = format!("{:#}", run(config).await.unwrap_err());
-
-    assert!(error.contains("needs a destination prefix"), "{error}");
-    assert_eq!(
-        bucket.keys(),
-        ["other/file.txt"],
-        "nothing uploaded or deleted"
-    );
 }
