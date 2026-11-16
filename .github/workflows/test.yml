@@ -8,7 +8,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -76,6 +76,15 @@ jobs:
 
       - run: npm test
       - run: npm pack --dry-run
+
+      - uses: dtolnay/rust-toolchain@59a558e8c538bf4a23bbffa19e5a278b703f2920 # 1.97
+
+      - name: Run the binary through the wrapper
+        env:
+          RUCS_BINARY_PATH: ${{ github.workspace }}/target/debug/rucs
+        run: |
+          cargo build --locked
+          node lib/cli.js --version
 
   zizmor:
     runs-on: ubuntu-latest
