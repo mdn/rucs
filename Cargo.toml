@@ -1,6 +1,6 @@
 [package]
 name = "rucs"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 description = "Upload a directory to Google Cloud Storage, adapting concurrency to API backpressure."
 license = "MPL-2.0"
