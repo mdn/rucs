@@ -197,6 +197,19 @@ async fn rejects_invalid_arguments_before_uploading() {
             stderr: "source must be a local directory",
         },
         Case {
+            name: "destination with parent segment",
+            args: &[
+                "rsync",
+                "-r",
+                "dir",
+                "gs://bucket/a/../b",
+                "--token",
+                "secret",
+            ],
+            code: 1,
+            stderr: "destination prefix must not contain",
+        },
+        Case {
             name: "inverted concurrency bounds",
             args: &[
                 "rsync",

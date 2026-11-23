@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use reqwest::header::HeaderValue;
 
 use crate::limiter::Bounds;
@@ -45,6 +45,28 @@ impl std::fmt::Debug for Token {
     }
 }
 
+/// A non-empty object name prefix, without leading or trailing `/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prefix(String);
+
+impl Prefix {
+    pub fn new(prefix: impl Into<String>) -> Result<Self> {
+        let prefix = prefix.into();
+        // Object URLs cannot address these segments; fail before anything is uploaded.
+        if prefix
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
+        {
+            bail!("destination prefix must not contain empty, `.` or `..` segments");
+        }
+        Ok(Self(prefix))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub source: PathBuf,
@@ -74,5 +96,47 @@ mod tests {
     fn token_is_redacted_in_debug_output() {
         let debug = format!("{:?}", Token::from("ya29.secret"));
         assert_eq!(debug, "Token(<redacted>)");
+    }
+
+    #[test]
+    fn prefix_has_only_plain_segments() {
+        struct Case {
+            prefix: &'static str,
+            valid: bool,
+        }
+        let cases = [
+            Case {
+                prefix: "deployments/1",
+                valid: true,
+            },
+            Case {
+                prefix: "",
+                valid: false,
+            },
+            Case {
+                prefix: "a/",
+                valid: false,
+            },
+            Case {
+                prefix: "a//b",
+                valid: false,
+            },
+            Case {
+                prefix: "a/../b",
+                valid: false,
+            },
+            Case {
+                prefix: "./a",
+                valid: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                Prefix::new(case.prefix).is_ok(),
+                case.valid,
+                "{:?}",
+                case.prefix
+            );
+        }
     }
 }
