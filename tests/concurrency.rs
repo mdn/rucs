@@ -3,13 +3,13 @@ mod common;
 use common::*;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn stays_within_concurrency() {
+async fn stays_within_max_concurrency() {
     let source = tempfile::tempdir().unwrap();
     write_files(source.path(), 300);
 
     let bucket = Arc::new(Bucket::default());
     let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
-    config.concurrency = 8;
+    config.concurrency = Bounds::new(4, 2, 8).unwrap();
     let uploaded = run(config).await.unwrap();
 
     assert_eq!(uploaded, 300);

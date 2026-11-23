@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use tokio::sync::Semaphore;
 
 use crate::backoff::{backoff, retry_after};
 use crate::config::Config;
+use crate::limiter::Limiter;
 
 /// Where and how requests are sent: the parts of `Config` that need parsing.
 pub(crate) struct Remote {
@@ -40,7 +42,7 @@ impl Remote {
             .default_headers(headers)
             .timeout(config.timeout)
             .connect_timeout(Duration::from_secs(10))
-            .pool_max_idle_per_host(config.concurrency)
+            .pool_max_idle_per_host(config.concurrency.max())
             .build()
             .context("cannot build HTTP client")?;
         Ok(Self {
@@ -59,6 +61,7 @@ impl Remote {
 pub(crate) struct Shared {
     pub(crate) config: Config,
     pub(crate) remote: Remote,
+    pub(crate) limiter: Arc<Limiter>,
     pub(crate) cpu: Semaphore,
     pub(crate) abort: AtomicBool,
 }
@@ -116,7 +119,7 @@ pub(crate) fn object_url(base: &Url, bucket: &str, prefix: &str, key: &str) -> R
     Ok(url)
 }
 
-/// Sends the request built by `build` until it is accepted, with backoff.
+/// Sends the request built by `build` until it is accepted, with the shared limiter and backoff.
 pub(crate) async fn send(shared: &Shared, build: impl Fn() -> RequestBuilder) -> Result<()> {
     let config = &shared.config;
     let mut last_reason = String::new();
@@ -124,8 +127,15 @@ pub(crate) async fn send(shared: &Shared, build: impl Fn() -> RequestBuilder) ->
         if shared.abort.load(Ordering::Relaxed) {
             bail!("aborted");
         }
-        match classify(build().send().await).await {
-            Outcome::Accepted => return Ok(()),
+        let (outcome, generation) = {
+            let permit = shared.limiter.acquire().await;
+            (classify(build().send().await).await, permit.generation())
+        };
+        match outcome {
+            Outcome::Accepted => {
+                shared.limiter.on_success();
+                return Ok(());
+            }
             Outcome::Fatal { reason, abort } => {
                 if abort {
                     shared.abort.store(true, Ordering::Relaxed);
@@ -133,6 +143,7 @@ pub(crate) async fn send(shared: &Shared, build: impl Fn() -> RequestBuilder) ->
                 bail!(reason);
             }
             Outcome::Retry { reason, after } => {
+                shared.limiter.on_backpressure(generation);
                 last_reason = reason;
                 if attempt + 1 == config.max_attempts {
                     break;

@@ -4,6 +4,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use reqwest::header::HeaderValue;
 
+use crate::limiter::Bounds;
+
 pub const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
 
 /// `Content-Encoding` to store compressible files with.
@@ -54,8 +56,7 @@ pub struct Config {
     pub compression: Compression,
     /// Send the CRC32C of each body so Cloud Storage rejects corrupted uploads.
     pub crc32c: bool,
-    /// Number of concurrent uploads.
-    pub concurrency: usize,
+    pub concurrency: Bounds,
     pub max_attempts: u32,
     pub backoff_base: Duration,
     pub timeout: Duration,
