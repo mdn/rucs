@@ -17,6 +17,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      rucs-binary-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@766a42937d994bd78bb4591385445c188ccb3f09 # 1.97
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Upload binary
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rucs-binary
+          path: target/debug/rucs
+          retention-days: 1
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -51,3 +74,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@766a42937d994bd78bb4591385445c188ccb3f09 # 1.97
 
       - run: cargo test --locked
+
+  npm:
+    needs: build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./rucs-npm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: rucs-npm/.nvmrc
+          package-manager-cache: false
+
+      - run: npm test
+      - run: npm pack --dry-run
+
+      - name: Download binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.rucs-binary-artifact-id }}
+          path: ${{ runner.temp }}/rucs
+
+      - name: Prepare binary
+        run: chmod +x "$RUNNER_TEMP/rucs/rucs"
+
+      - name: Run the binary through the wrapper
+        env:
+          RUCS_BINARY_PATH: ${{ runner.temp }}/rucs/rucs
+        run: node lib/cli.js --version

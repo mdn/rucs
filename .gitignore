@@ -3,3 +3,5 @@
 *.log
 .idea/
 .vscode/
+/rucs-npm/npm/
+node_modules/
