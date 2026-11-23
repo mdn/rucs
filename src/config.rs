@@ -6,6 +6,16 @@ use reqwest::header::HeaderValue;
 
 pub const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
 
+/// `Content-Encoding` to store compressible files with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    None,
+    /// Level 1-9.
+    Gzip(u32),
+    /// Level 1-22.
+    Zstd(i32),
+}
+
 /// OAuth access token, kept out of `Debug` output.
 #[derive(Clone)]
 pub struct Token(String);
@@ -41,6 +51,7 @@ pub struct Config {
     pub endpoint: String,
     pub token: Token,
     pub cache_control: Option<String>,
+    pub compression: Compression,
     /// Send the CRC32C of each body so Cloud Storage rejects corrupted uploads.
     pub crc32c: bool,
     /// Number of concurrent uploads.

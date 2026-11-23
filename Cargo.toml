@@ -22,11 +22,13 @@ base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 crc32c = "0.6.9"
 fastrand = "2.5.0"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 mime_guess = "2.0.5"
 percent-encoding = "2.3.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "process"] }
 walkdir = "2.5.0"
+zstd = "0.14.4"
 
 [dev-dependencies]
 axum = "0.8.9"
