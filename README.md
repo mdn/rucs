@@ -4,6 +4,7 @@ Rust Uploader for Cloud Storage: uploads a directory to Google Cloud Storage.
 
 - Uploads each file (following symlinks) with one `PUT`, without preconditions.
 - Uploads in random order to avoid `429 SlowDown` on sequential keys.
+- Reads and compresses files on all CPU cores (zstd level 3 by default, `--gzip-level` for gzip), skipping already-compressed formats.
 - Sends the CRC32C of each stored body (`x-goog-hash`), so Cloud Storage rejects corrupted uploads; `--no-crc32c` disables it.
 - Aborts on 401/403/404, which would repeat for every file.
 
@@ -38,6 +39,7 @@ The number of uploaded files goes to standard output, errors to standard error.
 - rucs does not compare the source with the destination: every run uploads every file. Unlike `gcloud storage rsync`, it is meant for deployments that replace a whole prefix.
 - Every regular file below the source is uploaded, including dotfiles. Symlinks are followed, also to targets outside the source directory.
 - Each file is read into memory and sent in one request. This suits many small files, not multi-gigabyte ones.
+- Cloud Storage only decompresses gzip on the fly ([decompressive transcoding](https://cloud.google.com/storage/docs/transcoding)). Objects stored with `Content-Encoding: zstd` (the default) are served as stored, so every client must accept zstd; use `--gzip-level` otherwise.
 - File names must be valid UTF-8.
 
 Only the command-line interface is supported. The `rucs` crate exposes no stable Rust API.

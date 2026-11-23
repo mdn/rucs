@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use clap::builder::RangedU64ValueParser;
-use rucs::{Config, DEFAULT_ENDPOINT, run};
+use rucs::{Compression, Config, DEFAULT_ENDPOINT, run};
 
 /// Upload a directory to Cloud Storage.
 #[derive(Parser)]
@@ -24,6 +24,18 @@ struct Cli {
     /// `Cache-Control` value for every object.
     #[arg(long)]
     cache_control: Option<String>,
+
+    /// zstd level (1-22) for compressible files.
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=22))]
+    zstd_level: i32,
+
+    /// gzip level (1-9) for compressible files, instead of zstd.
+    #[arg(long, conflicts_with = "zstd_level", value_parser = clap::value_parser!(u32).range(1..=9))]
+    gzip_level: Option<u32>,
+
+    /// Upload every file uncompressed.
+    #[arg(long, conflicts_with_all = ["zstd_level", "gzip_level"])]
+    no_compression: bool,
 
     /// Do not send the CRC32C of each object for Cloud Storage to verify.
     #[arg(long)]
@@ -58,6 +70,14 @@ fn parse_destination(destination: &str) -> Result<(String, String)> {
     Ok((bucket.to_owned(), prefix.trim_matches('/').to_owned()))
 }
 
+fn compression(cli: &Cli) -> Compression {
+    match cli.gzip_level {
+        _ if cli.no_compression => Compression::None,
+        Some(level) => Compression::Gzip(level),
+        None => Compression::Zstd(cli.zstd_level),
+    }
+}
+
 async fn gcloud_token() -> Result<String> {
     // The Windows SDK ships a batch file, which is only found with its extension.
     let gcloud = if cfg!(windows) {
@@ -86,6 +106,7 @@ async fn gcloud_token() -> Result<String> {
 impl Cli {
     /// Validates the arguments before falling back to `gcloud` for the token.
     async fn into_config(self) -> Result<Config> {
+        let compression = compression(&self);
         let (bucket, prefix) = parse_destination(&self.destination)?;
         let token = match self.token.filter(|token| !token.trim().is_empty()) {
             Some(token) => token,
@@ -98,6 +119,7 @@ impl Cli {
             endpoint: self.endpoint,
             token: token.into(),
             cache_control: self.cache_control,
+            compression,
             crc32c: !self.no_crc32c,
             concurrency: self.concurrency,
             timeout: Duration::from_secs(self.timeout),
@@ -171,6 +193,56 @@ mod tests {
     }
 
     #[test]
+    fn compression_defaults_to_zstd_3() {
+        struct Case {
+            args: &'static [&'static str],
+            expected: Option<Compression>,
+        }
+        let cases = [
+            Case {
+                args: &[],
+                expected: Some(Compression::Zstd(3)),
+            },
+            Case {
+                args: &["--zstd-level", "1"],
+                expected: Some(Compression::Zstd(1)),
+            },
+            Case {
+                args: &["--gzip-level", "6"],
+                expected: Some(Compression::Gzip(6)),
+            },
+            Case {
+                args: &["--no-compression"],
+                expected: Some(Compression::None),
+            },
+            Case {
+                args: &["--gzip-level", "0"],
+                expected: None,
+            },
+            Case {
+                args: &["--no-compression", "--gzip-level", "6"],
+                expected: None,
+            },
+            Case {
+                args: &["--no-compression", "--zstd-level", "3"],
+                expected: None,
+            },
+            Case {
+                args: &["--zstd-level", "3", "--gzip-level", "6"],
+                expected: None,
+            },
+            Case {
+                args: &["--gzip-level", "10"],
+                expected: None,
+            },
+        ];
+        for case in cases {
+            let actual = parse(case.args).map(|cli| compression(&cli));
+            assert_eq!(actual, case.expected, "{:?}", case.args);
+        }
+    }
+
+    #[test]
     fn invalid_arguments_are_rejected() {
         struct Case {
             args: &'static [&'static str],
@@ -192,6 +264,14 @@ mod tests {
             Case {
                 args: &["--concurrency", "0"],
                 valid: false,
+            },
+            Case {
+                args: &["--zstd-level", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--zstd-level", "3"],
+                valid: true,
             },
         ];
         for case in cases {

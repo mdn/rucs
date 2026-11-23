@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use reqwest::Method;
-use reqwest::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 
 use crate::files::Found;
 use crate::payload::Prepare;
@@ -26,8 +26,10 @@ pub(crate) async fn upload_all(shared: &Arc<Shared>, files: Vec<Found>) -> Resul
 async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
     let config = &shared.config;
     let payload = {
+        let _cpu = shared.cpu.acquire().await?;
         let prepare = Prepare {
             path: path.to_owned(),
+            compression: config.compression,
             crc32c: config.crc32c,
         };
         tokio::task::spawn_blocking(move || prepare.run()).await??
@@ -42,6 +44,9 @@ async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
         // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
         .header(CONTENT_LENGTH, payload.body.len())
         .body(payload.body);
+    if let Some(encoding) = payload.encoding {
+        request = request.header(CONTENT_ENCODING, encoding);
+    }
     if let Some(crc32c) = &payload.crc32c {
         request = request.header("x-goog-hash", format!("crc32c={crc32c}"));
     }

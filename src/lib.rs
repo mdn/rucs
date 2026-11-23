@@ -16,9 +16,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, bail};
+use tokio::sync::Semaphore;
 
 #[doc(hidden)]
-pub use config::{Config, DEFAULT_ENDPOINT, Token};
+pub use config::{Compression, Config, DEFAULT_ENDPOINT, Token};
 
 use files::{Found, collect_files};
 use request::{Remote, Shared};
@@ -31,9 +32,11 @@ pub async fn run(config: Config) -> Result<usize> {
     let source = config.source.clone();
     let files = tokio::task::spawn_blocking(move || shuffled_files(&source)).await??;
 
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let shared = Arc::new(Shared {
         config,
         remote,
+        cpu: Semaphore::new(cpus),
         abort: AtomicBool::new(false),
     });
 

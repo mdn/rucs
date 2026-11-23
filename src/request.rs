@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
+use tokio::sync::Semaphore;
 
 use crate::config::Config;
 
@@ -56,6 +57,7 @@ impl Remote {
 pub(crate) struct Shared {
     pub(crate) config: Config,
     pub(crate) remote: Remote,
+    pub(crate) cpu: Semaphore,
     pub(crate) abort: AtomicBool,
 }
 

@@ -2,6 +2,7 @@
 #![allow(dead_code, unused_imports)]
 
 pub use std::collections::HashMap;
+pub use std::io::Read;
 pub use std::path::Path;
 pub use std::sync::atomic::{AtomicUsize, Ordering};
 pub use std::sync::{Arc, Mutex};
@@ -15,11 +16,13 @@ pub use axum::response::{IntoResponse, Response};
 pub use axum::routing::put;
 pub use base64::Engine;
 pub use base64::engine::general_purpose::STANDARD;
-pub use rucs::{Config, run};
+pub use flate2::read::GzDecoder;
+pub use rucs::{Compression, Config, run};
 
 pub struct Object {
     pub body: Bytes,
     pub content_type: String,
+    pub content_encoding: Option<String>,
     pub cache_control: Option<String>,
     pub hash: Option<String>,
     pub content_length: Option<String>,
@@ -56,6 +59,7 @@ pub async fn put_object(
         Object {
             body,
             content_type: header("content-type").unwrap_or_default(),
+            content_encoding: header("content-encoding"),
             cache_control: header("cache-control"),
             hash: header("x-goog-hash"),
             content_length: header("content-length"),
@@ -82,6 +86,7 @@ pub fn config(source: &Path, endpoint: String) -> Config {
         endpoint,
         token: "token".into(),
         cache_control: Some("public, max-age=3600".into()),
+        compression: Compression::Gzip(6),
         crc32c: true,
         concurrency: 64,
         timeout: Duration::from_secs(10),
