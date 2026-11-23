@@ -4,6 +4,7 @@
 //! API and changes without notice between releases; see the
 //! [README](https://github.com/mdn/rucs#readme) for the command-line interface.
 
+mod backoff;
 mod config;
 mod files;
 mod payload;
@@ -19,6 +20,7 @@ use anyhow::{Result, bail};
 use tokio::sync::Semaphore;
 
 #[doc(hidden)]
+pub use backoff::DEFAULT_BACKOFF_BASE;
 pub use config::{Compression, Config, DEFAULT_ENDPOINT, Token};
 
 use files::{Found, collect_files};

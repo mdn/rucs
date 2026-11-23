@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use clap::builder::RangedU64ValueParser;
-use rucs::{Compression, Config, DEFAULT_ENDPOINT, run};
+use rucs::{Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, run};
 
 /// Upload a directory to Cloud Storage.
 #[derive(Parser)]
@@ -44,6 +44,10 @@ struct Cli {
     /// Number of concurrent uploads.
     #[arg(long, default_value_t = 128, value_parser = positive_usize())]
     concurrency: usize,
+
+    /// Attempts per object before giving up.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
+    max_attempts: u32,
 
     /// Per-request timeout in seconds.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
@@ -122,6 +126,8 @@ impl Cli {
             compression,
             crc32c: !self.no_crc32c,
             concurrency: self.concurrency,
+            max_attempts: self.max_attempts,
+            backoff_base: DEFAULT_BACKOFF_BASE,
             timeout: Duration::from_secs(self.timeout),
         })
     }
@@ -251,6 +257,14 @@ mod tests {
         let cases = [
             Case {
                 args: &[],
+                valid: true,
+            },
+            Case {
+                args: &["--max-attempts", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--max-attempts", "1"],
                 valid: true,
             },
             Case {

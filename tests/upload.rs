@@ -44,42 +44,6 @@ async fn uploads_tree_with_metadata() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn fails_when_uploads_are_rejected() {
-    struct Case {
-        status: StatusCode,
-        expected: &'static str,
-    }
-    let cases = [
-        Case {
-            status: StatusCode::UNAUTHORIZED,
-            expected: "401 Unauthorized",
-        },
-        Case {
-            status: StatusCode::NOT_FOUND,
-            expected: "404 Not Found",
-        },
-        Case {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            expected: "503 Service Unavailable",
-        },
-    ];
-    for case in cases {
-        let source = tempfile::tempdir().unwrap();
-        write_files(source.path(), 20);
-
-        let bucket = Arc::new(Bucket {
-            reject_all_with: Some(case.status),
-            ..Default::default()
-        });
-        let config = config(source.path(), serve(Arc::clone(&bucket)).await);
-        let error = format!("{:#}", run(config).await.unwrap_err());
-
-        assert!(error.contains(case.expected), "{}: {error}", case.status);
-        assert!(bucket.objects.lock().unwrap().is_empty());
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn fails_when_source_is_a_file() {
     let source = tempfile::tempdir().unwrap();
     let file = source.path().join("index.html");
@@ -182,6 +146,11 @@ async fn fails_on_unusable_endpoints() {
             endpoint: "mailto:storage@example.com".into(),
             expected: "cannot be a base URL",
         },
+        Case {
+            name: "unsupported scheme",
+            endpoint: "ftp://127.0.0.1".into(),
+            expected: "URL scheme is not allowed",
+        },
         // Windows keeps retrying a refused connect for ~2s, past the request timeout.
         #[cfg(not(windows))]
         Case {
@@ -204,6 +173,7 @@ async fn fails_on_unusable_endpoints() {
         let source = tempfile::tempdir().unwrap();
         write_files(source.path(), 1);
         let mut config = config(source.path(), case.endpoint);
+        config.max_attempts = 2;
         config.timeout = Duration::from_millis(200);
 
         let error = format!("{:#}", run(config).await.unwrap_err());

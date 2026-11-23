@@ -19,6 +19,8 @@ pub use base64::engine::general_purpose::STANDARD;
 pub use flate2::read::GzDecoder;
 pub use rucs::{Compression, Config, run};
 
+pub const MAX_THROTTLES_PER_OBJECT: usize = 3;
+
 pub struct Object {
     pub body: Bytes,
     pub content_type: String,
@@ -33,7 +35,13 @@ pub struct Bucket {
     pub objects: Mutex<HashMap<String, Object>>,
     pub in_flight: AtomicUsize,
     pub peak_in_flight: AtomicUsize,
+    /// Requests beyond this many concurrent ones get a 429, at most
+    /// `MAX_THROTTLES_PER_OBJECT` times per object so slow runners cannot exhaust the attempts.
+    pub capacity: Option<usize>,
+    pub throttled: Mutex<HashMap<String, usize>>,
     pub reject_all_with: Option<StatusCode>,
+    /// Answers each object's first request with `429` and `Retry-After: 0`.
+    pub retry_after_zero_once: bool,
 }
 
 pub async fn put_object(
@@ -45,10 +53,26 @@ pub async fn put_object(
     if let Some(status) = bucket.reject_all_with {
         return status.into_response();
     }
+    if bucket.retry_after_zero_once {
+        let mut throttled = bucket.throttled.lock().unwrap();
+        let count = throttled.entry(key.clone()).or_default();
+        if *count == 0 {
+            *count += 1;
+            return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")]).into_response();
+        }
+    }
     let in_flight = bucket.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
     bucket.peak_in_flight.fetch_max(in_flight, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(5)).await;
     bucket.in_flight.fetch_sub(1, Ordering::SeqCst);
+    if bucket.capacity.is_some_and(|capacity| in_flight > capacity) {
+        let mut throttled = bucket.throttled.lock().unwrap();
+        let count = throttled.entry(key.clone()).or_default();
+        if *count < MAX_THROTTLES_PER_OBJECT {
+            *count += 1;
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+    }
     let header = |name: &str| {
         headers
             .get(name)
@@ -89,6 +113,8 @@ pub fn config(source: &Path, endpoint: String) -> Config {
         compression: Compression::Gzip(6),
         crc32c: true,
         concurrency: 64,
+        max_attempts: 10,
+        backoff_base: Duration::from_millis(5),
         timeout: Duration::from_secs(10),
     }
 }
