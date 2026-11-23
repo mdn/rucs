@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use reqwest::header::HeaderValue;
 
 use crate::limiter::Bounds;
+use crate::order::Order;
 
 pub const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
 
@@ -57,6 +58,7 @@ pub struct Config {
     /// Send the CRC32C of each body so Cloud Storage rejects corrupted uploads.
     pub crc32c: bool,
     pub concurrency: Bounds,
+    pub order: Order,
     pub max_attempts: u32,
     pub backoff_base: Duration,
     pub timeout: Duration,

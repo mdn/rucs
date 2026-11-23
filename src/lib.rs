@@ -9,6 +9,8 @@ mod config;
 mod files;
 #[doc(hidden)]
 pub mod limiter;
+#[doc(hidden)]
+pub mod order;
 mod payload;
 mod request;
 #[doc(hidden)]
@@ -30,6 +32,7 @@ pub use config::{Compression, Config, DEFAULT_ENDPOINT, Token};
 
 use files::{Found, collect_files};
 use limiter::Limiter;
+use order::Order;
 use request::{Remote, Shared, object_url};
 use stats::{Stats, StatsLog, Summary};
 use upload::upload_all;
@@ -41,8 +44,8 @@ pub async fn run(config: Config) -> Result<Summary> {
     let remote = Remote::new(&config)?;
 
     let collecting = Instant::now();
-    let source = config.source.clone();
-    let files = tokio::task::spawn_blocking(move || shuffled_files(&source)).await??;
+    let (source, order) = (config.source.clone(), config.order);
+    let files = tokio::task::spawn_blocking(move || arranged_files(&source, order)).await??;
     let collected_in = collecting.elapsed();
 
     for file in &files {
@@ -69,13 +72,16 @@ pub async fn run(config: Config) -> Result<Summary> {
 }
 
 /// This walks `source` synchronously, so call it off the async runtime.
-fn shuffled_files(source: &Path) -> Result<Vec<Found>> {
-    let mut files = collect_files(source)?;
+fn arranged_files(source: &Path, order: Order) -> Result<Vec<Found>> {
+    let files = collect_files(source, order.needs_sizes())?;
     if files.is_empty() {
         bail!("no files found in {}", source.display());
     }
-    // Writes clustered in a narrow key range hit the bucket's rate limit; in
-    // random order the same upload ran more than twice as fast, unthrottled.
-    fastrand::shuffle(&mut files);
-    Ok(files)
+    // Writes clustered in a narrow key range hit the bucket's rate limit.
+    Ok(order::arrange(
+        files,
+        order,
+        &mut fastrand::Rng::new(),
+        |file| (&file.key, file.size),
+    ))
 }
