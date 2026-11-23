@@ -17,6 +17,7 @@ pub use axum::routing::put;
 pub use base64::Engine;
 pub use base64::engine::general_purpose::STANDARD;
 pub use flate2::read::GzDecoder;
+pub use rucs::limiter::Bounds;
 pub use rucs::{Compression, Config, run};
 
 pub const MAX_THROTTLES_PER_OBJECT: usize = 3;
@@ -112,7 +113,7 @@ pub fn config(source: &Path, endpoint: String) -> Config {
         cache_control: Some("public, max-age=3600".into()),
         compression: Compression::Gzip(6),
         crc32c: true,
-        concurrency: 64,
+        concurrency: Bounds::new(64, 2, 128).unwrap(),
         max_attempts: 10,
         backoff_base: Duration::from_millis(5),
         timeout: Duration::from_secs(10),

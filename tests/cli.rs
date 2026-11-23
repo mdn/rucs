@@ -149,6 +149,21 @@ async fn rejects_invalid_arguments_before_uploading() {
             code: 1,
             stderr: "destination must start with gs://",
         },
+        Case {
+            name: "inverted concurrency bounds",
+            args: &[
+                "dir",
+                "gs://bucket",
+                "--token",
+                "secret",
+                "--min-concurrency",
+                "9",
+                "--max-concurrency",
+                "8",
+            ],
+            code: 1,
+            stderr: "--min-concurrency (9) must not exceed --max-concurrency (8)",
+        },
     ];
     for case in cases {
         let output = rucs().args(case.args).output().await.unwrap();

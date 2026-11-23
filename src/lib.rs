@@ -7,6 +7,8 @@
 mod backoff;
 mod config;
 mod files;
+#[doc(hidden)]
+pub mod limiter;
 mod payload;
 mod request;
 mod tasks;
@@ -15,6 +17,7 @@ mod upload;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use tokio::sync::Semaphore;
@@ -24,8 +27,11 @@ pub use backoff::DEFAULT_BACKOFF_BASE;
 pub use config::{Compression, Config, DEFAULT_ENDPOINT, Token};
 
 use files::{Found, collect_files};
+use limiter::Limiter;
 use request::{Remote, Shared};
 use upload::upload_all;
+
+const CUT_INTERVAL: Duration = Duration::from_secs(3);
 
 #[doc(hidden)]
 pub async fn run(config: Config) -> Result<usize> {
@@ -36,6 +42,7 @@ pub async fn run(config: Config) -> Result<usize> {
 
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let shared = Arc::new(Shared {
+        limiter: Limiter::new(config.concurrency, CUT_INTERVAL),
         config,
         remote,
         cpu: Semaphore::new(cpus),

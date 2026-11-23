@@ -54,7 +54,8 @@ where
     };
     let mut tasks = JoinSet::new();
     for item in items {
-        while tasks.len() >= shared.config.concurrency {
+        // Tasks buffer their payload before acquiring a permit, so bound them by the current limit.
+        while tasks.len() >= shared.limiter.limit() * 2 {
             if let Some(joined) = tasks.join_next().await {
                 finished.record(joined);
             }

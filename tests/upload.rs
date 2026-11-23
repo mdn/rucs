@@ -125,7 +125,7 @@ async fn stops_spawning_uploads_once_aborted() {
     });
     let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
     // With room for every file, all are spawned before the first 403 arrives.
-    config.concurrency = 2;
+    config.concurrency = Bounds::new(2, 1, 2).unwrap();
 
     let error = format!("{:#}", run(config).await.unwrap_err());
 
