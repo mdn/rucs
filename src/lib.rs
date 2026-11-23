@@ -1,0 +1,54 @@
+//! `rucs` is a command-line tool that uploads a directory to Google Cloud Storage.
+//!
+//! This library only backs the `rucs` binary and its tests. It is not a supported
+//! API and changes without notice between releases; see the
+//! [README](https://github.com/mdn/rucs#readme) for the command-line interface.
+
+mod config;
+mod files;
+mod request;
+mod tasks;
+mod upload;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Result, bail};
+
+#[doc(hidden)]
+pub use config::{Config, DEFAULT_ENDPOINT, Token};
+
+use files::{Found, collect_files};
+use request::{Remote, Shared};
+use upload::upload_all;
+
+#[doc(hidden)]
+pub async fn run(config: Config) -> Result<usize> {
+    let remote = Remote::new(&config)?;
+
+    let source = config.source.clone();
+    let files = tokio::task::spawn_blocking(move || shuffled_files(&source)).await??;
+
+    let shared = Arc::new(Shared {
+        config,
+        remote,
+        abort: AtomicBool::new(false),
+    });
+
+    let total = files.len();
+    upload_all(&shared, files).await?;
+    Ok(total)
+}
+
+/// Walks `source` synchronously, so call it off the async runtime.
+fn shuffled_files(source: &Path) -> Result<Vec<Found>> {
+    let mut files = collect_files(source)?;
+    if files.is_empty() {
+        bail!("no files found in {}", source.display());
+    }
+    // Writes clustered in a narrow key range hit the bucket's rate limit; in
+    // random order the same upload ran more than twice as fast, unthrottled.
+    fastrand::shuffle(&mut files);
+    Ok(files)
+}

@@ -1,10 +1,196 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
 use clap::Parser;
+use clap::builder::RangedU64ValueParser;
+use rucs::{Config, DEFAULT_ENDPOINT, run};
 
 /// Upload a directory to Cloud Storage.
 #[derive(Parser)]
 #[command(version)]
-struct Cli {}
+struct Cli {
+    /// Directory to upload.
+    source: PathBuf,
 
-fn main() {
-    Cli::parse();
+    /// Destination, as `gs://<bucket>[/<prefix>]`.
+    destination: String,
+
+    /// OAuth access token; falls back to `gcloud auth print-access-token`.
+    #[arg(long, env = "GCS_ACCESS_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+
+    /// `Cache-Control` value for every object.
+    #[arg(long)]
+    cache_control: Option<String>,
+
+    /// Number of concurrent uploads.
+    #[arg(long, default_value_t = 128, value_parser = positive_usize())]
+    concurrency: usize,
+
+    /// Per-request timeout in seconds.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
+
+    /// Cloud Storage endpoint (XML and JSON API).
+    #[arg(long, default_value = DEFAULT_ENDPOINT)]
+    endpoint: String,
+}
+
+fn positive_usize() -> RangedU64ValueParser<usize> {
+    RangedU64ValueParser::new().range(1..)
+}
+
+/// Splits `gs://<bucket>[/<prefix>]`; an empty prefix means the whole bucket.
+fn parse_destination(destination: &str) -> Result<(String, String)> {
+    let Some(rest) = destination.strip_prefix("gs://") else {
+        bail!("destination must start with gs://");
+    };
+    let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+    if bucket.is_empty() {
+        bail!("destination has no bucket");
+    }
+    Ok((bucket.to_owned(), prefix.trim_matches('/').to_owned()))
+}
+
+async fn gcloud_token() -> Result<String> {
+    // The Windows SDK ships a batch file, which is only found with its extension.
+    let gcloud = if cfg!(windows) {
+        "gcloud.cmd"
+    } else {
+        "gcloud"
+    };
+    let output = tokio::process::Command::new(gcloud)
+        .args(["auth", "print-access-token"])
+        .output()
+        .await
+        .context("GCS_ACCESS_TOKEN is not set and gcloud could not be run")?;
+    if !output.status.success() {
+        bail!(
+            "gcloud auth print-access-token failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let token = String::from_utf8(output.stdout)?.trim().to_owned();
+    if token.is_empty() {
+        bail!("gcloud auth print-access-token printed an empty token");
+    }
+    Ok(token)
+}
+
+impl Cli {
+    /// Validates the arguments before falling back to `gcloud` for the token.
+    async fn into_config(self) -> Result<Config> {
+        let (bucket, prefix) = parse_destination(&self.destination)?;
+        let token = match self.token.filter(|token| !token.trim().is_empty()) {
+            Some(token) => token,
+            None => gcloud_token().await?,
+        };
+        Ok(Config {
+            source: self.source,
+            bucket,
+            prefix,
+            endpoint: self.endpoint,
+            token: token.into(),
+            cache_control: self.cache_control,
+            concurrency: self.concurrency,
+            timeout: Duration::from_secs(self.timeout),
+        })
+    }
+}
+
+async fn main_inner() -> Result<()> {
+    let config = Cli::parse().into_config().await?;
+    let uploaded = run(config).await?;
+    println!("Uploaded {uploaded} files");
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match main_inner().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ARGV: [&str; 3] = ["rucs", "dir", "gs://bucket"];
+
+    fn parse(args: &[&str]) -> Option<Cli> {
+        Cli::try_parse_from(ARGV.into_iter().chain(args.iter().copied())).ok()
+    }
+
+    #[test]
+    fn destination_is_split_into_bucket_and_prefix() {
+        struct Case {
+            destination: &'static str,
+            expected: Option<(&'static str, &'static str)>,
+        }
+        let cases = [
+            Case {
+                destination: "gs://bucket",
+                expected: Some(("bucket", "")),
+            },
+            Case {
+                destination: "gs://bucket/",
+                expected: Some(("bucket", "")),
+            },
+            Case {
+                destination: "gs://bucket/deployments/1/",
+                expected: Some(("bucket", "deployments/1")),
+            },
+            Case {
+                destination: "bucket/prefix",
+                expected: None,
+            },
+            Case {
+                destination: "gs:///prefix",
+                expected: None,
+            },
+        ];
+        for case in cases {
+            let actual = parse_destination(case.destination).ok();
+            let actual = actual
+                .as_ref()
+                .map(|(bucket, prefix)| (bucket.as_str(), prefix.as_str()));
+            assert_eq!(actual, case.expected, "{}", case.destination);
+        }
+    }
+
+    #[test]
+    fn invalid_arguments_are_rejected() {
+        struct Case {
+            args: &'static [&'static str],
+            valid: bool,
+        }
+        let cases = [
+            Case {
+                args: &[],
+                valid: true,
+            },
+            Case {
+                args: &["--timeout", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--timeout", "1"],
+                valid: true,
+            },
+            Case {
+                args: &["--concurrency", "0"],
+                valid: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(parse(case.args).is_some(), case.valid, "{:?}", case.args);
+        }
+    }
 }
