@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use tokio::sync::Semaphore;
@@ -68,6 +69,19 @@ pub(crate) struct Shared {
     pub(crate) abort: AtomicBool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Op {
+    Put,
+    List,
+    Delete,
+}
+
+/// A response that settles the request.
+pub(crate) struct Accepted {
+    pub(crate) status: StatusCode,
+    pub(crate) body: Bytes,
+}
+
 /// Why a request is retried, as counted in the retry statistics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cause {
@@ -89,7 +103,7 @@ impl fmt::Display for Cause {
 }
 
 enum Outcome {
-    Accepted,
+    Accepted(Accepted),
     Retry {
         cause: Cause,
         reason: String,
@@ -101,7 +115,7 @@ enum Outcome {
     },
 }
 
-/// What a status code means, before the body is read.
+/// What a status code means for `op`, before the body is read.
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Accept,
@@ -121,7 +135,11 @@ pub(crate) fn object_url(base: &Url, bucket: &str, prefix: &str, key: &str) -> R
 }
 
 /// Sends the request built by `build` until it is accepted, with the shared limiter and backoff.
-pub(crate) async fn send(shared: &Shared, build: impl Fn() -> RequestBuilder) -> Result<()> {
+pub(crate) async fn send(
+    shared: &Shared,
+    op: Op,
+    build: impl Fn() -> RequestBuilder,
+) -> Result<Accepted> {
     let config = &shared.config;
     let mut last_reason = String::new();
     for attempt in 0..config.max_attempts {
@@ -130,12 +148,15 @@ pub(crate) async fn send(shared: &Shared, build: impl Fn() -> RequestBuilder) ->
         }
         let (outcome, generation) = {
             let permit = shared.limiter.acquire().await;
-            (classify(build().send().await).await, permit.generation())
+            (
+                classify(build().send().await, op).await,
+                permit.generation(),
+            )
         };
         match outcome {
-            Outcome::Accepted => {
+            Outcome::Accepted(accepted) => {
                 shared.limiter.on_success();
-                return Ok(());
+                return Ok(accepted);
             }
             Outcome::Fatal { reason, abort } => {
                 if abort {
@@ -149,7 +170,7 @@ pub(crate) async fn send(shared: &Shared, build: impl Fn() -> RequestBuilder) ->
                 after,
             } => {
                 // Losing a race to create the parent folder is not overload.
-                if cause != Cause::Status(StatusCode::CONFLICT) {
+                if op != Op::Put || cause != Cause::Status(StatusCode::CONFLICT) {
                     shared.limiter.on_backpressure(generation);
                 }
                 last_reason = reason;
@@ -171,14 +192,17 @@ pub(crate) async fn send(shared: &Shared, build: impl Fn() -> RequestBuilder) ->
     )
 }
 
-async fn classify(response: reqwest::Result<reqwest::Response>) -> Outcome {
+async fn classify(response: reqwest::Result<reqwest::Response>, op: Op) -> Outcome {
     let response = match response {
         Ok(response) => response,
         Err(error) => return classify_error(&error),
     };
     let status = response.status();
-    match verdict(status) {
-        Verdict::Accept => Outcome::Accepted,
+    match verdict(status, op) {
+        Verdict::Accept => match response.bytes().await {
+            Ok(body) => Outcome::Accepted(Accepted { status, body }),
+            Err(error) => classify_error(&error),
+        },
         Verdict::Retry => Outcome::Retry {
             cause: Cause::Status(status),
             after: retry_after(response.headers()),
@@ -213,14 +237,23 @@ fn classify_error(error: &reqwest::Error) -> Outcome {
     }
 }
 
-fn verdict(status: StatusCode) -> Verdict {
+fn verdict(status: StatusCode, op: Op) -> Verdict {
     if status.is_success() {
+        Verdict::Accept
+    } else if op == Op::Delete
+        && matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::PRECONDITION_FAILED
+        )
+    {
+        // A delete wants the object gone, and leaves one alone that was replaced after listing.
         Verdict::Accept
     } else if is_retryable(status) {
         Verdict::Retry
     } else {
         Verdict::Fatal {
-            abort: is_fatal(status),
+            // The listing runs alongside the upload, which must not stop because of it.
+            abort: op != Op::List && is_fatal(status),
         }
     }
 }
@@ -239,7 +272,7 @@ fn is_retryable(status: StatusCode) -> bool {
 
 /// Whether every other upload would fail the same way, so that the run aborts.
 fn is_fatal(status: StatusCode) -> bool {
-    // A 404 on an object PUT means the bucket does not exist.
+    // A 404 on an object PUT or a listing means the bucket does not exist.
     matches!(
         status,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
@@ -269,47 +302,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verdict_depends_on_status() {
+    fn verdict_depends_on_status_and_operation() {
         struct Case {
             status: StatusCode,
+            op: Op,
             expected: Verdict,
         }
         let cases = [
             Case {
                 status: StatusCode::OK,
+                op: Op::Put,
+                expected: Verdict::Accept,
+            },
+            Case {
+                status: StatusCode::NO_CONTENT,
+                op: Op::Delete,
+                expected: Verdict::Accept,
+            },
+            Case {
+                status: StatusCode::NOT_FOUND,
+                op: Op::Delete,
                 expected: Verdict::Accept,
             },
             Case {
                 status: StatusCode::PRECONDITION_FAILED,
+                op: Op::Delete,
+                expected: Verdict::Accept,
+            },
+            Case {
+                status: StatusCode::PRECONDITION_FAILED,
+                op: Op::Put,
                 expected: Verdict::Retry,
             },
             Case {
                 status: StatusCode::CONFLICT,
+                op: Op::Put,
                 expected: Verdict::Retry,
             },
             Case {
                 status: StatusCode::TOO_MANY_REQUESTS,
+                op: Op::List,
                 expected: Verdict::Retry,
             },
             Case {
                 status: StatusCode::SERVICE_UNAVAILABLE,
+                op: Op::Delete,
                 expected: Verdict::Retry,
             },
             Case {
                 status: StatusCode::NOT_FOUND,
+                op: Op::Put,
                 expected: Verdict::Fatal { abort: true },
             },
             Case {
                 status: StatusCode::FORBIDDEN,
-                expected: Verdict::Fatal { abort: true },
+                op: Op::List,
+                expected: Verdict::Fatal { abort: false },
             },
             Case {
                 status: StatusCode::BAD_REQUEST,
+                op: Op::Put,
                 expected: Verdict::Fatal { abort: false },
             },
         ];
         for case in cases {
-            assert_eq!(verdict(case.status), case.expected, "{}", case.status);
+            let actual = verdict(case.status, case.op);
+            assert_eq!(actual, case.expected, "{} on {:?}", case.status, case.op);
         }
     }
 

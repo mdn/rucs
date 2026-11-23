@@ -19,6 +19,49 @@ pub enum Compression {
     Zstd(i32),
 }
 
+/// Deletes objects under the destination prefix that the upload did not write.
+#[derive(Clone, Debug, Default)]
+pub struct Obsolete {
+    /// Prefixes relative to the destination whose objects are never deleted.
+    pub keep: Vec<String>,
+    /// Only report what would be deleted.
+    pub dry_run: bool,
+}
+
+/// A non-empty object name prefix, without leading or trailing `/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prefix(String);
+
+impl Prefix {
+    pub fn new(prefix: impl Into<String>) -> Result<Self> {
+        let prefix = prefix.into();
+        // Uploads and the listing for obsolete objects would resolve these differently.
+        if prefix
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
+        {
+            bail!("destination prefix must not contain empty, `.` or `..` segments");
+        }
+        Ok(Self(prefix))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Where in the bucket the files go.
+#[derive(Clone, Debug)]
+pub enum Scope {
+    /// The whole bucket, which is too broad to delete obsolete objects from.
+    Bucket,
+    Prefix {
+        prefix: Prefix,
+        /// Delete obsolete objects after a fully successful upload.
+        delete_obsolete: Option<Obsolete>,
+    },
+}
+
 /// OAuth access token, kept out of `Debug` output.
 #[derive(Clone)]
 pub struct Token(String);
@@ -45,34 +88,11 @@ impl std::fmt::Debug for Token {
     }
 }
 
-/// A non-empty object name prefix, without leading or trailing `/`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Prefix(String);
-
-impl Prefix {
-    pub fn new(prefix: impl Into<String>) -> Result<Self> {
-        let prefix = prefix.into();
-        // Object URLs would skip these segments, writing outside the given prefix.
-        if prefix
-            .split('/')
-            .any(|segment| matches!(segment, "" | "." | ".."))
-        {
-            bail!("destination prefix must not contain empty, `.` or `..` segments");
-        }
-        Ok(Self(prefix))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub source: PathBuf,
     pub bucket: String,
-    /// Object name prefix without leading or trailing `/`; empty for the whole bucket.
-    pub prefix: String,
+    pub scope: Scope,
     pub endpoint: String,
     pub token: Token,
     pub cache_control: Option<String>,
@@ -88,15 +108,29 @@ pub struct Config {
     pub stats_file: Option<PathBuf>,
 }
 
+impl Config {
+    /// Empty for the whole bucket.
+    pub(crate) fn prefix(&self) -> &str {
+        match &self.scope {
+            Scope::Bucket => "",
+            Scope::Prefix { prefix, .. } => prefix.as_str(),
+        }
+    }
+
+    pub(crate) fn delete_obsolete(&self) -> Option<(&Prefix, &Obsolete)> {
+        match &self.scope {
+            Scope::Prefix {
+                prefix,
+                delete_obsolete: Some(obsolete),
+            } => Some((prefix, obsolete)),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn token_is_redacted_in_debug_output() {
-        let debug = format!("{:?}", Token::from("ya29.secret"));
-        assert_eq!(debug, "Token(<redacted>)");
-    }
 
     #[test]
     fn prefix_has_only_plain_segments() {
@@ -138,5 +172,11 @@ mod tests {
                 case.prefix
             );
         }
+    }
+
+    #[test]
+    fn token_is_redacted_in_debug_output() {
+        let debug = format!("{:?}", Token::from("ya29.secret"));
+        assert_eq!(debug, "Token(<redacted>)");
     }
 }

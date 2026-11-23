@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::files::Found;
 use crate::payload::Prepare;
-use crate::request::{Shared, object_url, send};
+use crate::request::{Op, Shared, object_url, send};
 use crate::stats::{self, UploadTotals};
 use crate::tasks::run_all;
 
@@ -58,10 +58,15 @@ async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
         };
         tokio::task::spawn_blocking(move || prepare.run()).await??
     };
-    let url = object_url(&shared.remote.base_url, &config.bucket, &config.prefix, key)?;
+    let url = object_url(
+        &shared.remote.base_url,
+        &config.bucket,
+        config.prefix(),
+        key,
+    )?;
     let content_type = mime_guess::from_path(path).first_or_octet_stream();
 
-    send(shared, || {
+    send(shared, Op::Put, || {
         let mut request = shared
             .remote
             .request(Method::PUT, url.clone())

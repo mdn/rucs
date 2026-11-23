@@ -177,6 +177,11 @@ async fn fails_on_unusable_endpoints() {
             endpoint: serve_broken(Broken::Closed).await,
             expected: "connection closed before message completed",
         },
+        Case {
+            name: "truncated body",
+            endpoint: serve_broken(Broken::TruncatedBody).await,
+            expected: "error decoding response body",
+        },
     ];
     for case in cases {
         let source = tempfile::tempdir().unwrap();

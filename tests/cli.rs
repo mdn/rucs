@@ -3,10 +3,11 @@ use std::path::Path;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 
+use axum::Json;
 use axum::Router;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::put;
+use axum::routing::{get, put};
 use tokio::process::Command;
 
 #[derive(Default)]
@@ -29,9 +30,27 @@ async fn put_object(
     StatusCode::OK
 }
 
+async fn list_objects(State(bucket): State<Arc<Bucket>>) -> Json<serde_json::Value> {
+    let objects = bucket.objects.lock().unwrap();
+    let items: Vec<_> = objects
+        .keys()
+        .map(|name| serde_json::json!({"name": name, "generation": "1"}))
+        .collect();
+    Json(serde_json::json!({"items": items}))
+}
+
+async fn delete_object(
+    State(bucket): State<Arc<Bucket>>,
+    UrlPath((_bucket, key)): UrlPath<(String, String)>,
+) -> StatusCode {
+    bucket.objects.lock().unwrap().remove(&key);
+    StatusCode::NO_CONTENT
+}
+
 async fn serve(bucket: Arc<Bucket>) -> String {
     let app = Router::new()
-        .route("/{bucket}/{*key}", put(put_object))
+        .route("/storage/v1/b/{bucket}/o", get(list_objects))
+        .route("/{bucket}/{*key}", put(put_object).delete(delete_object))
         .with_state(bucket);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -108,6 +127,69 @@ async fn exits_1_when_uploads_are_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn deletes_obsolete_objects_unless_kept_or_dry_run() {
+    struct Case {
+        name: &'static str,
+        args: &'static [&'static str],
+        stderr: &'static str,
+        stdout: &'static str,
+        remaining: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            name: "delete",
+            args: &["--delete-obsolete", "--keep", "static"],
+            stderr: "deleting 1 obsolete objects under deployments/1/",
+            stdout: "obsolete: 1 found",
+            remaining: &[
+                "deployments/1/docs/index.html",
+                "deployments/1/robots.txt",
+                "deployments/1/static/kept.js",
+            ],
+        },
+        Case {
+            name: "dry run",
+            args: &["--delete-obsolete", "--dry-run"],
+            stderr: "would delete 2 obsolete objects under deployments/1/",
+            stdout: "none deleted (dry run)",
+            remaining: &[
+                "deployments/1/docs/index.html",
+                "deployments/1/old.txt",
+                "deployments/1/robots.txt",
+                "deployments/1/static/kept.js",
+            ],
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_source(source.path());
+        let bucket = Arc::new(Bucket::default());
+        for key in ["deployments/1/old.txt", "deployments/1/static/kept.js"] {
+            let mut objects = bucket.objects.lock().unwrap();
+            objects.insert(key.to_owned(), String::new());
+        }
+        let endpoint = serve(Arc::clone(&bucket)).await;
+
+        let output = rucs()
+            .arg(source.path())
+            .args(["gs://bucket/deployments/1", "--token", "secret"])
+            .args(["--endpoint", &endpoint])
+            .args(case.args)
+            .output()
+            .await
+            .unwrap();
+
+        let (code, stdout, stderr) = text(&output);
+        assert_eq!(code, Some(0), "{}: {stderr}", case.name);
+        assert!(stderr.contains(case.stderr), "{}: {stderr}", case.name);
+        assert!(stdout.contains(case.stdout), "{}: {stdout}", case.name);
+        let objects = bucket.objects.lock().unwrap();
+        let remaining: Vec<_> = objects.keys().map(String::as_str).collect();
+        assert_eq!(remaining, case.remaining, "{}", case.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn exits_1_when_the_source_has_no_files() {
     let source = tempfile::tempdir().unwrap();
     std::fs::create_dir(source.path().join("empty")).unwrap();
@@ -126,6 +208,33 @@ async fn exits_1_when_the_source_has_no_files() {
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("no files found in"), "{stderr}");
     assert!(bucket.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn truncates_long_obsolete_listings() {
+    let source = tempfile::tempdir().unwrap();
+    write_source(source.path());
+    let bucket = Arc::new(Bucket::default());
+    for i in 0..22 {
+        let key = format!("deployments/1/old-{i:02}.txt");
+        bucket.objects.lock().unwrap().insert(key, String::new());
+    }
+    let endpoint = serve(Arc::clone(&bucket)).await;
+
+    let output = rucs()
+        .arg(source.path())
+        .args(["gs://bucket/deployments/1", "--token", "secret"])
+        .args(["--endpoint", &endpoint])
+        .args(["--delete-obsolete", "--dry-run"])
+        .output()
+        .await
+        .unwrap();
+
+    let (code, _, stderr) = text(&output);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("  deployments/1/old-19.txt\n"), "{stderr}");
+    assert!(!stderr.contains("old-20.txt"), "{stderr}");
+    assert!(stderr.contains("  ... and 2 more\n"), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -154,6 +263,18 @@ async fn rejects_invalid_arguments_before_uploading() {
             args: &["dir", "gs://bucket/a/../b", "--token", "secret"],
             code: 1,
             stderr: "destination prefix must not contain",
+        },
+        Case {
+            name: "obsolete objects of a whole bucket",
+            args: &[
+                "dir",
+                "gs://bucket",
+                "--token",
+                "secret",
+                "--delete-obsolete",
+            ],
+            code: 1,
+            stderr: "--delete-obsolete needs a destination prefix",
         },
         Case {
             name: "inverted concurrency bounds",

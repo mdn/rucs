@@ -31,6 +31,17 @@ struct Snapshot {
     wire_bytes: u64,
 }
 
+/// Durations of the phases around the upload, which `UploadTotals::elapsed` excludes.
+#[derive(Clone, Debug, Default)]
+pub struct PhaseTimes {
+    /// Walking the source and preparing the file list.
+    pub collect: Duration,
+    /// Listing the destination for `--delete-obsolete`, alongside the upload.
+    pub list: Duration,
+    /// Deleting the obsolete objects.
+    pub delete: Duration,
+}
+
 /// The upload as counted when it ended.
 #[derive(Debug)]
 pub struct UploadTotals {
@@ -50,8 +61,8 @@ pub struct UploadTotals {
 #[derive(Debug)]
 pub struct Summary {
     pub upload: UploadTotals,
-    /// Time spent walking the source, which `UploadTotals::elapsed` excludes.
-    pub collected_in: Duration,
+    pub deletion: Option<crate::Deletion>,
+    pub phases: PhaseTimes,
 }
 
 impl Stats {
@@ -154,7 +165,7 @@ impl std::fmt::Display for Summary {
         writeln!(
             f,
             "  scan:    {:.1}s collecting files, not included above",
-            self.collected_in.as_secs_f64()
+            self.phases.collect.as_secs_f64()
         )?;
         writeln!(
             f,
@@ -175,6 +186,26 @@ impl std::fmt::Display for Summary {
                 .collect::<Vec<_>>()
                 .join(", ");
             write!(f, "\n  retry causes: {causes}")?;
+        }
+        if let Some(deletion) = &self.deletion {
+            if deletion.dry_run {
+                write!(
+                    f,
+                    "\n  obsolete: {} found in {:.1}s of listing, none deleted (dry run)",
+                    deletion.found,
+                    self.phases.list.as_secs_f64()
+                )?;
+            } else {
+                write!(
+                    f,
+                    "\n  obsolete: {} found in {:.1}s of listing, {} deleted in {:.1}s, {} replaced since listing",
+                    deletion.found,
+                    self.phases.list.as_secs_f64(),
+                    deletion.deleted,
+                    self.phases.delete.as_secs_f64(),
+                    deletion.changed
+                )?;
+            }
         }
         Ok(())
     }
@@ -368,10 +399,10 @@ pub async fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Deletion;
 
-    #[test]
-    fn summary_reports_scan_duration() {
-        let summary = Summary {
+    fn summary(deletion: Option<Deletion>) -> Summary {
+        Summary {
             upload: UploadTotals {
                 files: 10,
                 failed: 0,
@@ -385,10 +416,61 @@ mod tests {
                 peak_wire_mb_per_s: 0.0,
                 elapsed: Duration::from_secs(2),
             },
-            collected_in: Duration::from_millis(2500),
+            deletion,
+            phases: PhaseTimes {
+                collect: Duration::from_millis(2500),
+                list: Duration::from_millis(61_200),
+                delete: Duration::from_millis(4_300),
+            },
+        }
+    }
+
+    #[test]
+    fn summary_reports_phase_durations() {
+        struct Case {
+            name: &'static str,
+            deletion: Option<Deletion>,
+            expected: &'static [&'static str],
+            absent: &'static [&'static str],
+        }
+        let found = |dry_run| Deletion {
+            found: 7,
+            deleted: 6,
+            changed: 1,
+            dry_run,
         };
-        let text = summary.to_string();
-        assert!(text.contains("scan:    2.5s collecting files"), "{text}");
+        let cases = [
+            Case {
+                name: "upload only",
+                deletion: None,
+                expected: &["scan:    2.5s collecting files"],
+                absent: &["obsolete"],
+            },
+            Case {
+                name: "deleted",
+                deletion: Some(found(false)),
+                expected: &[
+                    "scan:    2.5s collecting files",
+                    "obsolete: 7 found in 61.2s of listing, 6 deleted in 4.3s, 1 replaced since listing",
+                ],
+                absent: &["dry run"],
+            },
+            Case {
+                name: "dry run",
+                deletion: Some(found(true)),
+                expected: &["obsolete: 7 found in 61.2s of listing, none deleted (dry run)"],
+                absent: &["deleted in"],
+            },
+        ];
+        for case in cases {
+            let text = summary(case.deletion).to_string();
+            for expected in case.expected {
+                assert!(text.contains(expected), "{}: {text}", case.name);
+            }
+            for absent in case.absent {
+                assert!(!text.contains(absent), "{}: {text}", case.name);
+            }
+        }
     }
 
     fn sample() -> Sample {

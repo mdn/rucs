@@ -7,7 +7,9 @@ use clap::Parser;
 use clap::builder::RangedU64ValueParser;
 use rucs::limiter::Bounds;
 use rucs::order::Order;
-use rucs::{Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, Prefix, run};
+use rucs::{
+    Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, Obsolete, Prefix, Scope, run,
+};
 
 /// Upload a directory to Cloud Storage.
 #[derive(Parser)]
@@ -75,6 +77,18 @@ struct Cli {
     #[arg(long)]
     stats_file: Option<PathBuf>,
 
+    /// After a fully successful upload, delete the objects under the destination prefix that were not uploaded.
+    #[arg(long)]
+    delete_obsolete: bool,
+
+    /// With --delete-obsolete: never delete objects under this prefix, relative to the destination (repeatable).
+    #[arg(long, requires = "delete_obsolete", value_parser = non_empty)]
+    keep: Vec<String>,
+
+    /// With --delete-obsolete: only list the objects that would be deleted.
+    #[arg(long, requires = "delete_obsolete")]
+    dry_run: bool,
+
     /// Cloud Storage endpoint (XML and JSON API).
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     endpoint: String,
@@ -82,6 +96,13 @@ struct Cli {
 
 fn positive_usize() -> RangedU64ValueParser<usize> {
     RangedU64ValueParser::new().range(1..)
+}
+
+fn non_empty(value: &str) -> Result<String, String> {
+    match value.trim_matches('/') {
+        "" => Err("must not be empty".to_owned()),
+        _ => Ok(value.to_owned()),
+    }
 }
 
 /// Splits `gs://<bucket>[/<prefix>]`; no prefix means the whole bucket.
@@ -138,6 +159,19 @@ impl Cli {
     async fn into_config(self) -> Result<Config> {
         let compression = compression(&self);
         let (bucket, prefix) = parse_destination(&self.destination)?;
+        let scope = match (prefix, self.delete_obsolete) {
+            (Some(prefix), delete_obsolete) => Scope::Prefix {
+                prefix,
+                delete_obsolete: delete_obsolete.then_some(Obsolete {
+                    keep: self.keep,
+                    dry_run: self.dry_run,
+                }),
+            },
+            (None, false) => Scope::Bucket,
+            (None, true) => {
+                bail!("--delete-obsolete needs a destination prefix, not a whole bucket")
+            }
+        };
         let concurrency =
             Bounds::new(self.concurrency, self.min_concurrency, self.max_concurrency)?;
         let token = match self.token.filter(|token| !token.trim().is_empty()) {
@@ -147,7 +181,7 @@ impl Cli {
         Ok(Config {
             source: self.source,
             bucket,
-            prefix: prefix.as_ref().map_or("", Prefix::as_str).to_owned(),
+            scope,
             endpoint: self.endpoint,
             token: token.into(),
             cache_control: self.cache_control,
@@ -339,6 +373,37 @@ mod tests {
             Case {
                 args: &[],
                 valid: true,
+            },
+            Case {
+                args: &["--delete-obsolete"],
+                valid: true,
+            },
+            Case {
+                args: &["--delete-obsolete", "--keep", "static/"],
+                valid: true,
+            },
+            Case {
+                args: &[
+                    "--delete-obsolete",
+                    "--keep",
+                    "a",
+                    "--keep",
+                    "b",
+                    "--dry-run",
+                ],
+                valid: true,
+            },
+            Case {
+                args: &["--keep", "static/"],
+                valid: false,
+            },
+            Case {
+                args: &["--dry-run"],
+                valid: false,
+            },
+            Case {
+                args: &["--delete-obsolete", "--keep", "/"],
+                valid: false,
             },
             Case {
                 args: &["--max-attempts", "0"],

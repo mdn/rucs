@@ -9,6 +9,7 @@ mod config;
 mod files;
 #[doc(hidden)]
 pub mod limiter;
+mod obsolete;
 #[doc(hidden)]
 pub mod order;
 mod payload;
@@ -18,6 +19,7 @@ pub mod stats;
 mod tasks;
 mod upload;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -28,13 +30,16 @@ use tokio::sync::Semaphore;
 
 #[doc(hidden)]
 pub use backoff::DEFAULT_BACKOFF_BASE;
-pub use config::{Compression, Config, DEFAULT_ENDPOINT, Prefix, Token};
+pub use config::{Compression, Config, DEFAULT_ENDPOINT, Obsolete, Prefix, Scope, Token};
+#[doc(hidden)]
+pub use obsolete::Deletion;
 
 use files::{Found, collect_files};
 use limiter::Limiter;
+use obsolete::{delete_listed, list_obsolete};
 use order::Order;
 use request::{Remote, Shared};
-use stats::{Stats, Summary};
+use stats::{PhaseTimes, Stats, Summary};
 use upload::upload_all;
 
 const CUT_INTERVAL: Duration = Duration::from_secs(3);
@@ -46,7 +51,15 @@ pub async fn run(config: Config) -> Result<Summary> {
     let collecting = Instant::now();
     let (source, order) = (config.source.clone(), config.order);
     let files = tokio::task::spawn_blocking(move || arranged_files(&source, order)).await??;
-    let collected_in = collecting.elapsed();
+    let expected: HashSet<String> = if config.delete_obsolete().is_some() {
+        files.iter().map(|file| file.key.clone()).collect()
+    } else {
+        HashSet::new()
+    };
+    let mut phases = PhaseTimes {
+        collect: collecting.elapsed(),
+        ..PhaseTimes::default()
+    };
 
     let csv = config
         .stats_file
@@ -63,15 +76,35 @@ pub async fn run(config: Config) -> Result<Summary> {
         abort: AtomicBool::new(false),
     });
 
-    let (upload, finished) = upload_all(&shared, files, csv).await?;
-    let summary = Summary {
-        upload,
-        collected_in,
+    // Uploaded keys are expected, so listing alongside the upload cannot catch them.
+    let listing = async {
+        let (prefix, obsolete) = shared.config.delete_obsolete()?;
+        let listing = Instant::now();
+        let listed = list_obsolete(&shared, prefix, obsolete, &expected).await;
+        Some((listed, listing.elapsed()))
     };
-    match finished {
-        Ok(()) => Ok(summary),
-        Err(error) => Err(anyhow!("{error}\n\n{summary}")),
+    let (uploaded, listed) = tokio::join!(upload_all(&shared, files, csv), listing);
+    let (upload, finished) = uploaded?;
+    if let Err(error) = finished {
+        let summary = Summary {
+            upload,
+            deletion: None,
+            phases,
+        };
+        return Err(anyhow!("{error}\n\n{summary}"));
     }
+    let deletion = match (listed, shared.config.delete_obsolete()) {
+        (Some((listed, list_time)), Some((prefix, obsolete))) => {
+            phases.list = list_time;
+            Some(delete_listed(&shared, prefix, obsolete, listed?, &mut phases).await?)
+        }
+        _ => None,
+    };
+    Ok(Summary {
+        upload,
+        deletion,
+        phases,
+    })
 }
 
 /// Walks `source` synchronously, so call it off the async runtime.
