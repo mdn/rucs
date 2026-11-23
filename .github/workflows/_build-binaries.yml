@@ -1,0 +1,41 @@
+name: _build-binaries
+
+on:
+  workflow_call:
+    inputs:
+      dry-run:
+        description: "Build and archive the binaries without uploading them"
+        required: true
+        type: boolean
+
+# Inherited from the caller, which needs `contents: write` to upload.
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
+        with:
+          bin: rucs
+          target: ${{ matrix.target }}
+          profile: release-lto
+          dry-run: ${{ inputs.dry-run }}
