@@ -61,6 +61,16 @@ Progress samples and the final summary go to standard output, errors and the fir
 
 Only the command-line interface is supported. The `rucs` crate exposes no stable Rust API.
 
+## Installation
+
+From npm (the binary ships in a per-platform optional dependency, e.g. `@mdn/rucs-linux-x64`):
+
+```sh
+npx @mdn/rucs <source-dir> gs://<bucket>/<prefix>
+```
+
+Set `RUCS_BINARY_PATH` to use a different binary. See [`rucs-npm`](rucs-npm/README.md) for the package layout.
+
 ## Development
 
 ```sh
@@ -73,6 +83,8 @@ The tests run against an in-process mock of the Cloud Storage API, so they need 
 ```sh
 cargo run --locked -- <source-dir> gs://<bucket>/<prefix>
 ```
+
+To test the npm wrapper, run `npm test` in `rucs-npm/`.
 
 Optionally, run `lefthook install` to run the checks before each commit and push.
 
