@@ -8,4 +8,6 @@
 
 * @mdn/engineering
 
+/Cargo.lock @mdn/engineering @mdn-bot 
+/Cargo.toml @mdn/engineering @mdn-bot
 /SECURITY.md @mdn/engineering
