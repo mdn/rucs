@@ -4,6 +4,7 @@ Rust Uploader for Cloud Storage: uploads a directory to Google Cloud Storage.
 
 - Uploads each file (following symlinks) with one `PUT`, without preconditions.
 - Uploads in random order to avoid `429 SlowDown` on sequential keys.
+- Sends the CRC32C of each stored body (`x-goog-hash`), so Cloud Storage rejects corrupted uploads; `--no-crc32c` disables it.
 - Aborts on 401/403/404, which would repeat for every file.
 
 ## Usage

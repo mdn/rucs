@@ -41,6 +41,8 @@ pub struct Config {
     pub endpoint: String,
     pub token: Token,
     pub cache_control: Option<String>,
+    /// Send the CRC32C of each body so Cloud Storage rejects corrupted uploads.
+    pub crc32c: bool,
     /// Number of concurrent uploads.
     pub concurrency: usize,
     pub timeout: Duration,

@@ -6,6 +6,7 @@
 
 mod config;
 mod files;
+mod payload;
 mod request;
 mod tasks;
 mod upload;

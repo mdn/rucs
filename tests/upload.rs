@@ -25,6 +25,30 @@ async fn uploads_tree_with_metadata() {
     let logo = &objects["deployments/1/logo.png"];
     assert_eq!(logo.content_type, "image/png");
     assert_eq!(&logo.body[..], [0x89, b'P', b'N', b'G']);
+
+    for (key, object) in objects.iter() {
+        let expected = STANDARD.encode(crc32c::crc32c(&object.body).to_be_bytes());
+        assert_eq!(
+            object.hash.as_deref(),
+            Some(format!("crc32c={expected}").as_str()),
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn omits_crc32c_when_disabled() {
+    let source = tempfile::tempdir().unwrap();
+    write_files(source.path(), 3);
+
+    let bucket = Arc::new(Bucket::default());
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.crc32c = false;
+    run(config).await.unwrap();
+
+    let objects = bucket.objects.lock().unwrap();
+    assert_eq!(objects.len(), 3);
+    assert!(objects.values().all(|object| object.hash.is_none()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

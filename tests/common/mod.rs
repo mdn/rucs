@@ -13,12 +13,15 @@ pub use axum::extract::{Path as UrlPath, State};
 pub use axum::http::{HeaderMap, StatusCode};
 pub use axum::response::{IntoResponse, Response};
 pub use axum::routing::put;
+pub use base64::Engine;
+pub use base64::engine::general_purpose::STANDARD;
 pub use rucs::{Config, run};
 
 pub struct Object {
     pub body: Bytes,
     pub content_type: String,
     pub cache_control: Option<String>,
+    pub hash: Option<String>,
     pub content_length: Option<String>,
 }
 
@@ -54,6 +57,7 @@ pub async fn put_object(
             body,
             content_type: header("content-type").unwrap_or_default(),
             cache_control: header("cache-control"),
+            hash: header("x-goog-hash"),
             content_length: header("content-length"),
         },
     );
@@ -78,6 +82,7 @@ pub fn config(source: &Path, endpoint: String) -> Config {
         endpoint,
         token: "token".into(),
         cache_control: Some("public, max-age=3600".into()),
+        crc32c: true,
         concurrency: 64,
         timeout: Duration::from_secs(10),
     }

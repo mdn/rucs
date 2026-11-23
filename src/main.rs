@@ -25,6 +25,10 @@ struct Cli {
     #[arg(long)]
     cache_control: Option<String>,
 
+    /// Do not send the CRC32C of each object for Cloud Storage to verify.
+    #[arg(long)]
+    no_crc32c: bool,
+
     /// Number of concurrent uploads.
     #[arg(long, default_value_t = 128, value_parser = positive_usize())]
     concurrency: usize,
@@ -94,6 +98,7 @@ impl Cli {
             endpoint: self.endpoint,
             token: token.into(),
             cache_control: self.cache_control,
+            crc32c: !self.no_crc32c,
             concurrency: self.concurrency,
             timeout: Duration::from_secs(self.timeout),
         })
