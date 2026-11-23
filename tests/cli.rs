@@ -99,6 +99,70 @@ async fn exits_1_when_an_upload_is_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn deletes_unmatched_objects_unless_kept_or_dry_run() {
+    struct Case {
+        name: &'static str,
+        args: &'static [&'static str],
+        stderr: &'static str,
+        stdout: &'static str,
+        remaining: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            name: "delete",
+            args: &[
+                "--delete-unmatched-destination-objects",
+                "--keep-unmatched",
+                "static/",
+            ],
+            stderr: "deleting 1 unmatched objects under deployments/1/",
+            stdout: "unmatched: 1 found",
+            remaining: &[
+                "deployments/1/docs/index.html",
+                "deployments/1/robots.txt",
+                "deployments/1/static/kept.js",
+            ],
+        },
+        Case {
+            name: "dry run",
+            args: &["--delete-unmatched-destination-objects", "--dry-run"],
+            stderr: "would delete 2 unmatched objects under deployments/1/",
+            stdout: "none deleted (dry run)",
+            remaining: &["deployments/1/old.txt", "deployments/1/static/kept.js"],
+        },
+        Case {
+            name: "dry run without deletion",
+            args: &["--dry-run"],
+            stderr: "",
+            stdout: "Would upload 2 files (dry run)",
+            remaining: &["deployments/1/old.txt", "deployments/1/static/kept.js"],
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_source(source.path());
+        let bucket = Arc::new(Bucket::default());
+        bucket.seed(&["deployments/1/old.txt", "deployments/1/static/kept.js"]);
+        let endpoint = serve(Arc::clone(&bucket)).await;
+
+        let output = rsync()
+            .arg(source.path())
+            .args(["gs://bucket/deployments/1", "--token", "secret"])
+            .args(["--endpoint", &endpoint])
+            .args(case.args)
+            .output()
+            .await
+            .unwrap();
+
+        let (code, stdout, stderr) = text(&output);
+        assert_eq!(code, Some(0), "{}: {stderr}", case.name);
+        assert!(stderr.contains(case.stderr), "{}: {stderr}", case.name);
+        assert!(stdout.contains(case.stdout), "{}: {stdout}", case.name);
+        assert_eq!(bucket.keys(), case.remaining, "{}", case.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn exits_1_when_the_source_has_no_files() {
     let source = tempfile::tempdir().unwrap();
     std::fs::create_dir(source.path().join("empty")).unwrap();
@@ -117,6 +181,120 @@ async fn exits_1_when_the_source_has_no_files() {
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("no files found in"), "{stderr}");
     assert!(bucket.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_unmatched_objects_in_full_only_in_dry_runs() {
+    struct Case {
+        name: &'static str,
+        args: &'static [&'static str],
+        stdout: &'static [&'static str],
+        stderr: &'static [&'static str],
+        absent: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "dry run",
+            args: &["--dry-run"],
+            stdout: &["deployments/1/old-00.txt\n", "deployments/1/old-21.txt\n"],
+            stderr: &["would delete 22 unmatched objects"],
+            absent: "more",
+        },
+        Case {
+            name: "delete",
+            args: &[],
+            stdout: &[],
+            stderr: &["  deployments/1/old-19.txt\n", "  ... and 2 more\n"],
+            absent: "old-20.txt",
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_source(source.path());
+        let bucket = Arc::new(Bucket::default());
+        for i in 0..22 {
+            bucket.seed(&[&format!("deployments/1/old-{i:02}.txt")]);
+        }
+        let endpoint = serve(Arc::clone(&bucket)).await;
+
+        let output = rsync()
+            .arg(source.path())
+            .args(["gs://bucket/deployments/1", "--token", "secret"])
+            .args(["--endpoint", &endpoint])
+            .arg("--delete-unmatched-destination-objects")
+            .args(case.args)
+            .output()
+            .await
+            .unwrap();
+
+        let (code, stdout, stderr) = text(&output);
+        assert_eq!(code, Some(0), "{}: {stderr}", case.name);
+        for expected in case.stdout {
+            assert!(stdout.contains(expected), "{}: {stdout}", case.name);
+        }
+        for expected in case.stderr {
+            assert!(stderr.contains(expected), "{}: {stderr}", case.name);
+        }
+        assert!(!stderr.contains(case.absent), "{}: {stderr}", case.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_unmatched_objects_once_when_ranges_overlap() {
+    let source = tempfile::tempdir().unwrap();
+    // Enough files for two ranges, which this bucket answers alike.
+    for i in 0..801 {
+        std::fs::write(source.path().join(format!("{i}.txt")), "x").unwrap();
+    }
+    let bucket = Arc::new(Bucket {
+        ignore_list_offsets: true,
+        ..Default::default()
+    });
+    bucket.seed(&["deployments/1/old.txt"]);
+    let endpoint = serve(Arc::clone(&bucket)).await;
+
+    let output = rsync()
+        .arg(source.path())
+        .args(["gs://bucket/deployments/1", "--token", "secret"])
+        .args(["--endpoint", &endpoint])
+        .args(["--delete-unmatched-destination-objects", "--dry-run"])
+        .output()
+        .await
+        .unwrap();
+
+    let (code, _, stderr) = text(&output);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("would delete 1 unmatched objects"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn warns_about_objects_replaced_since_listing() {
+    let source = tempfile::tempdir().unwrap();
+    write_source(source.path());
+    let bucket = Arc::new(Bucket {
+        reject_deletes_with: Some(StatusCode::PRECONDITION_FAILED),
+        ..Default::default()
+    });
+    bucket.seed(&["deployments/1/old.txt"]);
+    let endpoint = serve(Arc::clone(&bucket)).await;
+
+    let output = rsync()
+        .arg(source.path())
+        .args(["gs://bucket/deployments/1", "--token", "secret"])
+        .args(["--endpoint", &endpoint])
+        .arg("--delete-unmatched-destination-objects")
+        .output()
+        .await
+        .unwrap();
+
+    let (code, stdout, stderr) = text(&output);
+    assert_eq!(code, Some(0), "{stderr}");
+    let warning = "warning: not deleted deployments/1/old.txt: replaced since listing\n";
+    assert!(stderr.contains(warning), "{stderr}");
+    assert!(stdout.contains("1 replaced since listing"), "{stdout}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -162,7 +340,7 @@ async fn rejects_invalid_arguments_before_uploading() {
             name: "destination with leading empty segment",
             args: &["rsync", "-r", "dir", "gs://bucket//a", "--token", "secret"],
             code: 1,
-            stderr: "destination prefix must not contain empty",
+            stderr: "prefix must not contain empty",
         },
         Case {
             name: "destination with doubled slash",
@@ -175,7 +353,7 @@ async fn rejects_invalid_arguments_before_uploading() {
                 "secret",
             ],
             code: 1,
-            stderr: "destination prefix must not contain empty",
+            stderr: "prefix must not contain empty",
         },
         Case {
             name: "download",
@@ -207,7 +385,7 @@ async fn rejects_invalid_arguments_before_uploading() {
                 "secret",
             ],
             code: 1,
-            stderr: "destination prefix must not contain",
+            stderr: "invalid destination: prefix must not contain",
         },
         Case {
             name: "inverted concurrency bounds",

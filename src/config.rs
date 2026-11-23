@@ -19,6 +19,35 @@ pub enum Compression {
     Zstd(i32),
 }
 
+/// Deletes objects under the destination prefix, or in the whole bucket, that the upload did not write.
+#[derive(Clone, Debug, Default)]
+pub struct DeleteUnmatched {
+    /// Prefixes relative to the destination whose objects are never deleted.
+    pub keep: Vec<Prefix>,
+}
+
+/// A non-empty object name prefix, without leading or trailing `/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prefix(String);
+
+impl Prefix {
+    pub fn new(prefix: impl Into<String>) -> Result<Self> {
+        let prefix = prefix.into();
+        // Reject segments that resolve differently when uploading vs listing
+        if prefix
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
+        {
+            bail!("prefix must not contain empty, `.` or `..` segments");
+        }
+        Ok(Self(prefix))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// OAuth access token, kept out of `Debug` output.
 #[derive(Clone)]
 pub struct Token(String);
@@ -45,28 +74,6 @@ impl std::fmt::Debug for Token {
     }
 }
 
-/// A non-empty object name prefix, without leading or trailing `/`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Prefix(String);
-
-impl Prefix {
-    pub fn new(prefix: impl Into<String>) -> Result<Self> {
-        let prefix = prefix.into();
-        // Object URLs cannot address these segments; fail before anything is uploaded.
-        if prefix
-            .split('/')
-            .any(|segment| matches!(segment, "" | "." | ".."))
-        {
-            bail!("destination prefix must not contain empty, `.` or `..` segments");
-        }
-        Ok(Self(prefix))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub source: PathBuf,
@@ -86,17 +93,15 @@ pub struct Config {
     pub timeout: Duration,
     pub stats_interval: Duration,
     pub stats_file: Option<PathBuf>,
+    /// Delete the objects under the prefix that were not uploaded, after a fully successful upload.
+    pub delete_unmatched: Option<DeleteUnmatched>,
+    /// Upload and delete nothing; only report what would be.
+    pub dry_run: bool,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn token_is_redacted_in_debug_output() {
-        let debug = format!("{:?}", Token::from("ya29.secret"));
-        assert_eq!(debug, "Token(<redacted>)");
-    }
 
     #[test]
     fn prefix_has_only_plain_segments() {
@@ -138,5 +143,11 @@ mod tests {
                 case.prefix
             );
         }
+    }
+
+    #[test]
+    fn token_is_redacted_in_debug_output() {
+        let debug = format!("{:?}", Token::from("ya29.secret"));
+        assert_eq!(debug, "Token(<redacted>)");
     }
 }

@@ -7,7 +7,9 @@ use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
 use rucs::limiter::Bounds;
 use rucs::order::Order;
-use rucs::{Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, Prefix, run};
+use rucs::{
+    Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, DeleteUnmatched, Prefix, run,
+};
 
 /// Rust Uploader for Cloud Storage.
 #[derive(Parser)]
@@ -87,6 +89,23 @@ struct Rsync {
     #[arg(long)]
     stats_file: Option<PathBuf>,
 
+    /// After a fully successful upload, delete the objects at the destination that were not uploaded.
+    #[arg(long)]
+    delete_unmatched_destination_objects: bool,
+
+    /// With --delete-unmatched-destination-objects: never delete objects under this prefix, relative to the destination (repeatable).
+    #[arg(
+        long,
+        value_name = "PREFIX",
+        requires = "delete_unmatched_destination_objects",
+        value_parser = keep_prefix
+    )]
+    keep_unmatched: Vec<Prefix>,
+
+    /// Upload and delete nothing; report what would be uploaded and deleted.
+    #[arg(long)]
+    dry_run: bool,
+
     /// Cloud Storage endpoint (XML and JSON API).
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     endpoint: String,
@@ -94,6 +113,10 @@ struct Rsync {
 
 fn positive_usize() -> RangedU64ValueParser<usize> {
     RangedU64ValueParser::new().range(1..)
+}
+
+fn keep_prefix(value: &str) -> Result<Prefix> {
+    Prefix::new(value.strip_suffix('/').unwrap_or(value))
 }
 
 /// Splits `gs://<bucket>[/<prefix>]`; no prefix means the whole bucket.
@@ -107,7 +130,10 @@ fn parse_destination(destination: &str) -> Result<(String, Option<Prefix>)> {
     }
     let prefix = match prefix {
         "" => None,
-        prefix => Some(Prefix::new(prefix.strip_suffix('/').unwrap_or(prefix))?),
+        prefix => Some(
+            Prefix::new(prefix.strip_suffix('/').unwrap_or(prefix))
+                .context("invalid destination")?,
+        ),
     };
     Ok((bucket.to_owned(), prefix))
 }
@@ -180,6 +206,12 @@ impl Rsync {
             timeout: Duration::from_secs(self.timeout),
             stats_interval: Duration::from_secs(self.stats_interval),
             stats_file: self.stats_file,
+            delete_unmatched: self.delete_unmatched_destination_objects.then_some(
+                DeleteUnmatched {
+                    keep: self.keep_unmatched,
+                },
+            ),
+            dry_run: self.dry_run,
         })
     }
 }
@@ -374,6 +406,69 @@ mod tests {
             Case {
                 args: &[],
                 valid: true,
+            },
+            Case {
+                args: &["--delete-unmatched-destination-objects"],
+                valid: true,
+            },
+            Case {
+                args: &[
+                    "--delete-unmatched-destination-objects",
+                    "--keep-unmatched",
+                    "static/",
+                ],
+                valid: true,
+            },
+            Case {
+                args: &[
+                    "--delete-unmatched-destination-objects",
+                    "--keep-unmatched",
+                    "a",
+                    "--keep-unmatched",
+                    "b",
+                    "--dry-run",
+                ],
+                valid: true,
+            },
+            Case {
+                args: &["--keep-unmatched", "static/"],
+                valid: false,
+            },
+            Case {
+                args: &["--dry-run"],
+                valid: true,
+            },
+            Case {
+                args: &[
+                    "--delete-unmatched-destination-objects",
+                    "--keep-unmatched",
+                    "/",
+                ],
+                valid: false,
+            },
+            Case {
+                args: &[
+                    "--delete-unmatched-destination-objects",
+                    "--keep-unmatched",
+                    "a/../b",
+                ],
+                valid: false,
+            },
+            Case {
+                args: &[
+                    "--delete-unmatched-destination-objects",
+                    "--keep-unmatched",
+                    "a//b",
+                ],
+                valid: false,
+            },
+            Case {
+                args: &[
+                    "--delete-unmatched-destination-objects",
+                    "--keep-unmatched",
+                    "a/b//",
+                ],
+                valid: false,
             },
             Case {
                 args: &["--max-attempts", "0"],
