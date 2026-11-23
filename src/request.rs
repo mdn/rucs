@@ -7,6 +7,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use tokio::sync::Semaphore;
 
+use crate::backoff::{backoff, retry_after};
 use crate::config::Config;
 
 /// Where and how requests are sent: the parts of `Config` that need parsing.
@@ -62,6 +63,26 @@ pub(crate) struct Shared {
     pub(crate) abort: AtomicBool,
 }
 
+enum Outcome {
+    Accepted,
+    Retry {
+        reason: String,
+        after: Option<Duration>,
+    },
+    Fatal {
+        reason: String,
+        abort: bool,
+    },
+}
+
+/// What a status code means, before the body is read.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Accept,
+    Retry,
+    Fatal { abort: bool },
+}
+
 /// Builds the URL of an object, failing unless it addresses exactly that name.
 pub(crate) fn object_url(base: &Url, bucket: &str, prefix: &str, key: &str) -> Result<Url> {
     let prefix_segments: Vec<&str> = if prefix.is_empty() {
@@ -95,27 +116,103 @@ pub(crate) fn object_url(base: &Url, bucket: &str, prefix: &str, key: &str) -> R
     Ok(url)
 }
 
-/// Sends `request`, and aborts the run on a status that would repeat for every object.
-pub(crate) async fn send(shared: &Shared, request: RequestBuilder) -> Result<()> {
-    if shared.abort.load(Ordering::Relaxed) {
-        bail!("aborted");
+/// Sends the request built by `build` until it is accepted, with backoff.
+pub(crate) async fn send(shared: &Shared, build: impl Fn() -> RequestBuilder) -> Result<()> {
+    let config = &shared.config;
+    let mut last_reason = String::new();
+    for attempt in 0..config.max_attempts {
+        if shared.abort.load(Ordering::Relaxed) {
+            bail!("aborted");
+        }
+        match classify(build().send().await).await {
+            Outcome::Accepted => return Ok(()),
+            Outcome::Fatal { reason, abort } => {
+                if abort {
+                    shared.abort.store(true, Ordering::Relaxed);
+                }
+                bail!(reason);
+            }
+            Outcome::Retry { reason, after } => {
+                last_reason = reason;
+                if attempt + 1 == config.max_attempts {
+                    break;
+                }
+                let delay = backoff(config.backoff_base, attempt);
+                // A `Retry-After: 0` must not defeat the backoff.
+                tokio::time::sleep(after.map_or(delay, |after| after.max(delay))).await;
+            }
+        }
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| anyhow!(error_chain(&error)))?;
+    bail!(
+        "gave up after {} attempts: {last_reason}",
+        config.max_attempts
+    )
+}
+
+async fn classify(response: reqwest::Result<reqwest::Response>) -> Outcome {
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => return classify_error(&error),
+    };
     let status = response.status();
-    if status.is_success() {
-        return Ok(());
+    match verdict(status) {
+        Verdict::Accept => Outcome::Accepted,
+        Verdict::Retry => Outcome::Retry {
+            after: retry_after(response.headers()),
+            reason: reason(response).await,
+        },
+        Verdict::Fatal { abort } => Outcome::Fatal {
+            reason: reason(response).await,
+            abort,
+        },
     }
+}
+
+fn classify_error(error: &reqwest::Error) -> Outcome {
+    if error.is_builder() {
+        return Outcome::Fatal {
+            reason: error_chain(error),
+            abort: true,
+        };
+    }
+    // Timeouts and resets are how an overloaded endpoint usually shows up.
+    Outcome::Retry {
+        reason: error_chain(error),
+        after: None,
+    }
+}
+
+fn verdict(status: StatusCode) -> Verdict {
+    if status.is_success() {
+        Verdict::Accept
+    } else if is_retryable(status) {
+        Verdict::Retry
+    } else {
+        Verdict::Fatal {
+            abort: is_fatal(status),
+        }
+    }
+}
+
+fn is_retryable(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            // Under load, Cloud Storage answers 412 although no precondition is sent.
+            | StatusCode::PRECONDITION_FAILED
+            // 409 FolderAlreadyExists, when concurrent writes create the same parent folder.
+            | StatusCode::CONFLICT
+    ) || status.is_server_error()
+}
+
+/// Whether every other upload would fail the same way, so that the run aborts.
+fn is_fatal(status: StatusCode) -> bool {
     // A 404 on an object PUT means the bucket does not exist.
-    if matches!(
+    matches!(
         status,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-    ) {
-        shared.abort.store(true, Ordering::Relaxed);
-    }
-    bail!(reason(response).await)
+    )
 }
 
 async fn reason(response: reqwest::Response) -> String {
@@ -139,6 +236,51 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verdict_depends_on_status() {
+        struct Case {
+            status: StatusCode,
+            expected: Verdict,
+        }
+        let cases = [
+            Case {
+                status: StatusCode::OK,
+                expected: Verdict::Accept,
+            },
+            Case {
+                status: StatusCode::PRECONDITION_FAILED,
+                expected: Verdict::Retry,
+            },
+            Case {
+                status: StatusCode::CONFLICT,
+                expected: Verdict::Retry,
+            },
+            Case {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                expected: Verdict::Retry,
+            },
+            Case {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                expected: Verdict::Retry,
+            },
+            Case {
+                status: StatusCode::NOT_FOUND,
+                expected: Verdict::Fatal { abort: true },
+            },
+            Case {
+                status: StatusCode::FORBIDDEN,
+                expected: Verdict::Fatal { abort: true },
+            },
+            Case {
+                status: StatusCode::BAD_REQUEST,
+                expected: Verdict::Fatal { abort: false },
+            },
+        ];
+        for case in cases {
+            assert_eq!(verdict(case.status), case.expected, "{}", case.status);
+        }
+    }
 
     #[test]
     fn object_url_encodes_segments() {

@@ -61,54 +61,6 @@ async fn omits_crc32c_when_disabled() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn fails_when_one_upload_is_rejected() {
-    struct Case {
-        status: StatusCode,
-        expected: &'static str,
-        fatal: bool,
-    }
-    let cases = [
-        Case {
-            status: StatusCode::UNAUTHORIZED,
-            expected: "401 Unauthorized",
-            fatal: true,
-        },
-        Case {
-            status: StatusCode::NOT_FOUND,
-            expected: "404 Not Found",
-            fatal: true,
-        },
-        Case {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            expected: "503 Service Unavailable",
-            fatal: false,
-        },
-    ];
-    for case in cases {
-        let source = tempfile::tempdir().unwrap();
-        write_files(source.path(), 20);
-
-        let bucket = Arc::new(Bucket {
-            first_answers: Mutex::new(VecDeque::from([case.status])),
-            ..Default::default()
-        });
-        let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
-        config.concurrency = 2;
-        let error = format!("{:#}", run(config).await.unwrap_err());
-
-        assert!(error.contains(case.expected), "{}: {error}", case.status);
-        let uploaded = bucket.objects.lock().unwrap().len();
-        if case.fatal {
-            // Only the uploads already in flight finish, the rest is never started.
-            assert!(uploaded < 19, "{}: {uploaded} uploaded", case.status);
-        } else {
-            assert_eq!(uploaded, 19, "{}: {error}", case.status);
-            assert!(error.contains("1 of 20 uploads failed"), "{error}");
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn fails_when_source_is_a_file() {
     let source = tempfile::tempdir().unwrap();
     let file = source.path().join("index.html");
@@ -260,6 +212,11 @@ async fn fails_on_unusable_endpoints() {
             endpoint: "mailto:storage@example.com".into(),
             expected: "cannot be a base URL",
         },
+        Case {
+            name: "unsupported scheme",
+            endpoint: "ftp://127.0.0.1".into(),
+            expected: "URL scheme is not allowed",
+        },
         // Windows keeps retrying a refused connect for ~2s, past the request timeout.
         #[cfg(not(windows))]
         Case {
@@ -282,6 +239,7 @@ async fn fails_on_unusable_endpoints() {
         let source = tempfile::tempdir().unwrap();
         write_files(source.path(), 1);
         let mut config = config(source.path(), case.endpoint);
+        config.max_attempts = 2;
         config.timeout = Duration::from_millis(200);
 
         let error = format!("{:#}", run(config).await.unwrap_err());

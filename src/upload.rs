@@ -37,21 +37,24 @@ async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
     let url = object_url(&shared.remote.base_url, &config.bucket, &config.prefix, key)?;
     let content_type = mime_guess::from_path(path).first_or_octet_stream();
 
-    let mut request = shared
-        .remote
-        .request(Method::PUT, url)
-        .header(CONTENT_TYPE, content_type.as_ref())
-        // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
-        .header(CONTENT_LENGTH, payload.body.len())
-        .body(payload.body);
-    if let Some(encoding) = payload.encoding {
-        request = request.header(CONTENT_ENCODING, encoding);
-    }
-    if let Some(crc32c) = &payload.crc32c {
-        request = request.header("x-goog-hash", format!("crc32c={crc32c}"));
-    }
-    if let Some(cache_control) = &shared.remote.cache_control {
-        request = request.header(CACHE_CONTROL, cache_control);
-    }
-    send(shared, request).await
+    send(shared, || {
+        let mut request = shared
+            .remote
+            .request(Method::PUT, url.clone())
+            .header(CONTENT_TYPE, content_type.as_ref())
+            // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
+            .header(CONTENT_LENGTH, payload.body.len())
+            .body(payload.body.clone());
+        if let Some(encoding) = payload.encoding {
+            request = request.header(CONTENT_ENCODING, encoding);
+        }
+        if let Some(crc32c) = &payload.crc32c {
+            request = request.header("x-goog-hash", format!("crc32c={crc32c}"));
+        }
+        if let Some(cache_control) = &shared.remote.cache_control {
+            request = request.header(CACHE_CONTROL, cache_control);
+        }
+        request
+    })
+    .await
 }

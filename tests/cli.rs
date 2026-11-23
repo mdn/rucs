@@ -72,7 +72,7 @@ async fn exits_1_when_an_upload_is_rejected() {
     let source = tempfile::tempdir().unwrap();
     write_source(source.path());
     let bucket = Arc::new(Bucket {
-        first_answers: Mutex::new(VecDeque::from([StatusCode::FORBIDDEN])),
+        first_answers: Mutex::new(VecDeque::from([StatusCode::FORBIDDEN.into()])),
         ..Default::default()
     });
     let endpoint = serve(Arc::clone(&bucket)).await;
