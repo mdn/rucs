@@ -63,6 +63,12 @@ Only the command-line interface is supported. The `rucs` crate exposes no stable
 
 ## Installation
 
+From crates.io:
+
+```sh
+cargo install rucs
+```
+
 From npm (the binary ships in a per-platform optional dependency, e.g. `@mdn/rucs-linux-x64`):
 
 ```sh

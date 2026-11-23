@@ -12,7 +12,8 @@
   "homepage": "https://github.com/mdn/rucs/tree/main/rucs-npm",
   "scripts": {
     "test": "node --test",
-    "prepare-platform-packages": "node ./scripts/prepare-platform-packages.mjs"
+    "prepare-platform-packages": "node ./scripts/prepare-platform-packages.mjs",
+    "unpack-release-assets": "node ./scripts/unpack-release-assets.mjs"
   },
   "bin": {
     "rucs": "lib/cli.js"

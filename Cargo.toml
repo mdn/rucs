@@ -36,3 +36,11 @@ zstd = "0.14.4"
 axum = "0.8.9"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["net"] }
+
+[profile.release-lto]
+inherits = "release"
+opt-level = 3
+debug = "none"
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
