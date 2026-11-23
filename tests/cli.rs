@@ -150,6 +150,12 @@ async fn rejects_invalid_arguments_before_uploading() {
             stderr: "destination must start with gs://",
         },
         Case {
+            name: "destination with parent segment",
+            args: &["dir", "gs://bucket/a/../b", "--token", "secret"],
+            code: 1,
+            stderr: "destination prefix must not contain",
+        },
+        Case {
             name: "inverted concurrency bounds",
             args: &[
                 "dir",

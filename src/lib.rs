@@ -28,7 +28,7 @@ use tokio::sync::Semaphore;
 
 #[doc(hidden)]
 pub use backoff::DEFAULT_BACKOFF_BASE;
-pub use config::{Compression, Config, DEFAULT_ENDPOINT, Token};
+pub use config::{Compression, Config, DEFAULT_ENDPOINT, Prefix, Token};
 
 use files::{Found, collect_files};
 use limiter::Limiter;

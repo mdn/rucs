@@ -7,7 +7,7 @@ use clap::Parser;
 use clap::builder::RangedU64ValueParser;
 use rucs::limiter::Bounds;
 use rucs::order::Order;
-use rucs::{Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, run};
+use rucs::{Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, Prefix, run};
 
 /// Upload a directory to Cloud Storage.
 #[derive(Parser)]
@@ -84,8 +84,8 @@ fn positive_usize() -> RangedU64ValueParser<usize> {
     RangedU64ValueParser::new().range(1..)
 }
 
-/// Splits `gs://<bucket>[/<prefix>]`; an empty prefix means the whole bucket.
-fn parse_destination(destination: &str) -> Result<(String, String)> {
+/// Splits `gs://<bucket>[/<prefix>]`; no prefix means the whole bucket.
+fn parse_destination(destination: &str) -> Result<(String, Option<Prefix>)> {
     let Some(rest) = destination.strip_prefix("gs://") else {
         bail!("destination must start with gs://");
     };
@@ -93,7 +93,11 @@ fn parse_destination(destination: &str) -> Result<(String, String)> {
     if bucket.is_empty() {
         bail!("destination has no bucket");
     }
-    Ok((bucket.to_owned(), prefix.trim_matches('/').to_owned()))
+    let prefix = match prefix.trim_matches('/') {
+        "" => None,
+        prefix => Some(Prefix::new(prefix)?),
+    };
+    Ok((bucket.to_owned(), prefix))
 }
 
 fn compression(cli: &Cli) -> Compression {
@@ -143,7 +147,7 @@ impl Cli {
         Ok(Config {
             source: self.source,
             bucket,
-            prefix,
+            prefix: prefix.as_ref().map_or("", Prefix::as_str).to_owned(),
             endpoint: self.endpoint,
             token: token.into(),
             cache_control: self.cache_control,
@@ -215,12 +219,24 @@ mod tests {
                 destination: "gs:///prefix",
                 expected: None,
             },
+            Case {
+                destination: "gs://bucket/a//b",
+                expected: None,
+            },
+            Case {
+                destination: "gs://bucket/a/../b",
+                expected: None,
+            },
+            Case {
+                destination: "gs://bucket/./a",
+                expected: None,
+            },
         ];
         for case in cases {
             let actual = parse_destination(case.destination).ok();
-            let actual = actual
-                .as_ref()
-                .map(|(bucket, prefix)| (bucket.as_str(), prefix.as_str()));
+            let actual = actual.as_ref().map(|(bucket, prefix)| {
+                (bucket.as_str(), prefix.as_ref().map_or("", Prefix::as_str))
+            });
             assert_eq!(actual, case.expected, "{}", case.destination);
         }
     }
