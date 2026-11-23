@@ -27,9 +27,10 @@ async fn backs_off_and_completes_when_throttled() {
     let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
     config.backoff_base = Duration::from_millis(40);
     let base = config.backoff_base;
-    let uploaded = run(config).await.unwrap();
+    let summary = run(config).await.unwrap();
 
-    assert_eq!(uploaded, 600);
+    assert_eq!(summary.upload.files, 600);
+    assert_eq!(summary.upload.failed, 0);
     assert_eq!(bucket.objects.lock().unwrap().len(), 600);
     let throttled: usize = bucket.throttled.lock().unwrap().values().sum();
     assert_eq!(throttled, 600 * MAX_THROTTLES_PER_OBJECT);
@@ -44,6 +45,18 @@ async fn backs_off_and_completes_when_throttled() {
         mean >= expected.mul_f64(0.75),
         "mean gap {mean:?}, expected about {expected:?}"
     );
+    assert_eq!(
+        summary.upload.retries,
+        600 * MAX_THROTTLES_PER_OBJECT as u64
+    );
+    assert_eq!(
+        summary.upload.retry_causes.get("429"),
+        Some(&summary.upload.retries)
+    );
+    assert!(
+        summary.upload.limit_decreases > 0,
+        "expected the limit to drop"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -55,11 +68,11 @@ async fn waits_for_retry_after() {
         fail_once_with: Some(Answer::retry_after(StatusCode::TOO_MANY_REQUESTS, 1)),
         ..Default::default()
     });
-    let uploaded = run(config(source.path(), serve(Arc::clone(&bucket)).await))
+    let summary = run(config(source.path(), serve(Arc::clone(&bucket)).await))
         .await
         .unwrap();
 
-    assert_eq!(uploaded, 5);
+    assert_eq!(summary.upload.files, 5);
     let gaps = gaps(&bucket);
     assert_eq!(gaps.len(), 5);
     // The retry is sent after the first response, so no tolerance is needed.
@@ -176,11 +189,11 @@ async fn retries_each_retryable_status_once() {
             fail_once_with: Some(case.status.into()),
             ..Default::default()
         });
-        let uploaded = run(config(source.path(), serve(Arc::clone(&bucket)).await))
+        let summary = run(config(source.path(), serve(Arc::clone(&bucket)).await))
             .await
             .unwrap();
 
-        assert_eq!(uploaded, 20, "{}", case.status);
+        assert_eq!(summary.upload.files, 20, "{}", case.status);
         let arrivals = bucket.arrivals.lock().unwrap();
         assert_eq!(arrivals.len(), 20, "{}", case.status);
         for (key, attempts) in arrivals.iter() {
@@ -198,12 +211,12 @@ async fn retries_after_zero_retry_after() {
         fail_once_with: Some(Answer::retry_after(StatusCode::TOO_MANY_REQUESTS, 0)),
         ..Default::default()
     });
-    let uploaded = run(config(source.path(), serve(Arc::clone(&bucket)).await))
+    let summary = run(config(source.path(), serve(Arc::clone(&bucket)).await))
         .await
         .unwrap();
 
-    assert_eq!(uploaded, 20);
-    assert_eq!(bucket.objects.lock().unwrap().len(), 20);
+    assert_eq!(summary.upload.files, 20);
+    assert_eq!(summary.upload.retry_causes.get("429"), Some(&20));
 }
 
 #[tokio::test(flavor = "multi_thread")]

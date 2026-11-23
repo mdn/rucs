@@ -61,7 +61,11 @@ async fn uploads_with_the_given_token_and_exits_0() {
 
     let (code, stdout, stderr) = text(&output);
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(stdout.contains("Uploaded 2 files"), "{stdout}");
+    let first = stdout
+        .lines()
+        .find(|l| l.starts_with("Uploaded "))
+        .unwrap_or("");
+    assert!(first.starts_with("Uploaded 2 files in "), "{stdout}");
     let expected = ["deployments/1/docs/index.html", "deployments/1/robots.txt"]
         .map(|key| (key.to_owned(), Some("Bearer secret".to_owned())));
     assert_eq!(authorizations(&bucket), BTreeMap::from(expected));

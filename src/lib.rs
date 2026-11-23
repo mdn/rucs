@@ -11,15 +11,17 @@ mod files;
 pub mod limiter;
 mod payload;
 mod request;
+#[doc(hidden)]
+pub mod stats;
 mod tasks;
 mod upload;
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::Semaphore;
 
 #[doc(hidden)]
@@ -29,34 +31,41 @@ pub use config::{Compression, Config, DEFAULT_ENDPOINT, Token};
 use files::{Found, collect_files};
 use limiter::Limiter;
 use request::{Remote, Shared, object_url};
+use stats::{Stats, StatsLog, Summary};
 use upload::upload_all;
 
 const CUT_INTERVAL: Duration = Duration::from_secs(3);
 
 #[doc(hidden)]
-pub async fn run(config: Config) -> Result<usize> {
+pub async fn run(config: Config) -> Result<Summary> {
     let remote = Remote::new(&config)?;
 
+    let collecting = Instant::now();
     let source = config.source.clone();
     let files = tokio::task::spawn_blocking(move || shuffled_files(&source)).await??;
+    let collected_in = collecting.elapsed();
 
     for file in &files {
         object_url(&remote.base_url, &config.bucket, &config.prefix, &file.key)
             .with_context(|| format!("cannot upload {}", file.path.display()))?;
     }
 
+    let stats_log = StatsLog::create(config.stats_file.as_deref())?;
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let shared = Arc::new(Shared {
         limiter: Limiter::new(config.concurrency, CUT_INTERVAL),
+        stats: Arc::new(Stats::new(files.len() as u64)),
         config,
         remote,
         cpu: Semaphore::new(cpus),
         abort: AtomicBool::new(false),
     });
 
-    let total = files.len();
-    upload_all(&shared, files).await?;
-    Ok(total)
+    let (summary, finished) = upload_all(&shared, files, stats_log, collected_in).await?;
+    match finished {
+        Ok(()) => Ok(summary),
+        Err(error) => Err(anyhow!("{error}\n\n{summary}")),
+    }
 }
 
 /// This walks `source` synchronously, so call it off the async runtime.

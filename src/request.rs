@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -11,6 +12,7 @@ use tokio::sync::Semaphore;
 use crate::backoff::{backoff, retry_after};
 use crate::config::Config;
 use crate::limiter::Limiter;
+use crate::stats::Stats;
 
 /// Where and how requests are sent: the parts of `Config` that need parsing.
 pub(crate) struct Remote {
@@ -62,13 +64,35 @@ pub(crate) struct Shared {
     pub(crate) config: Config,
     pub(crate) remote: Remote,
     pub(crate) limiter: Arc<Limiter>,
+    pub(crate) stats: Arc<Stats>,
     pub(crate) cpu: Semaphore,
     pub(crate) abort: AtomicBool,
+}
+
+/// Why a request is retried, as counted in the retry statistics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    Timeout,
+    Connect,
+    Transport,
+    Status(StatusCode),
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cause::Timeout => f.write_str("timeout"),
+            Cause::Connect => f.write_str("connect"),
+            Cause::Transport => f.write_str("transport"),
+            Cause::Status(status) => write!(f, "{}", status.as_u16()),
+        }
+    }
 }
 
 enum Outcome {
     Accepted,
     Retry {
+        cause: Cause,
         reason: String,
         after: Option<Duration>,
     },
@@ -142,11 +166,18 @@ pub(crate) async fn send(shared: &Shared, build: impl Fn() -> RequestBuilder) ->
                 }
                 bail!(reason);
             }
-            Outcome::Retry { reason, after } => {
+            Outcome::Retry {
+                cause,
+                reason,
+                after,
+            } => {
                 shared.limiter.on_backpressure(generation);
                 last_reason = reason;
                 if attempt + 1 == config.max_attempts {
                     break;
+                }
+                if shared.stats.retried(&cause.to_string()) {
+                    eprintln!("first retry caused by {cause}: {last_reason}");
                 }
                 let delay = backoff(config.backoff_base, attempt);
                 // A `Retry-After: 0` must not defeat the backoff.
@@ -169,6 +200,7 @@ async fn classify(response: reqwest::Result<reqwest::Response>) -> Outcome {
     match verdict(status) {
         Verdict::Accept => Outcome::Accepted,
         Verdict::Retry => Outcome::Retry {
+            cause: Cause::Status(status),
             after: retry_after(response.headers()),
             reason: reason(response).await,
         },
@@ -187,7 +219,15 @@ fn classify_error(error: &reqwest::Error) -> Outcome {
         };
     }
     // Timeouts and resets are how an overloaded endpoint usually shows up.
+    let cause = if error.is_timeout() {
+        Cause::Timeout
+    } else if error.is_connect() {
+        Cause::Connect
+    } else {
+        Cause::Transport
+    };
     Outcome::Retry {
+        cause,
         reason: error_chain(error),
         after: None,
     }
@@ -290,6 +330,35 @@ mod tests {
         ];
         for case in cases {
             assert_eq!(verdict(case.status), case.expected, "{}", case.status);
+        }
+    }
+
+    #[test]
+    fn cause_is_displayed_as_in_the_statistics() {
+        struct Case {
+            cause: Cause,
+            expected: &'static str,
+        }
+        let cases = [
+            Case {
+                cause: Cause::Timeout,
+                expected: "timeout",
+            },
+            Case {
+                cause: Cause::Connect,
+                expected: "connect",
+            },
+            Case {
+                cause: Cause::Transport,
+                expected: "transport",
+            },
+            Case {
+                cause: Cause::Status(StatusCode::TOO_MANY_REQUESTS),
+                expected: "429",
+            },
+        ];
+        for case in cases {
+            assert_eq!(case.cause.to_string(), case.expected);
         }
     }
 
