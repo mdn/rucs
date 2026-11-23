@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use clap::builder::RangedU64ValueParser;
 use rucs::limiter::Bounds;
+use rucs::order::Order;
 use rucs::{Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, run};
 
 /// Upload a directory to Cloud Storage.
@@ -53,6 +54,10 @@ struct Cli {
     /// Upper bound for the adaptive concurrency limit.
     #[arg(long, default_value_t = 2048, value_parser = positive_usize())]
     max_concurrency: usize,
+
+    /// Upload sequence: `*seed` write one file per folder first, `spread` spaces the files of a folder evenly.
+    #[arg(long, value_enum, default_value_t)]
+    order: Order,
 
     /// Attempts per object before giving up.
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
@@ -145,6 +150,7 @@ impl Cli {
             compression,
             crc32c: !self.no_crc32c,
             concurrency,
+            order: self.order,
             max_attempts: self.max_attempts,
             backoff_base: DEFAULT_BACKOFF_BASE,
             timeout: Duration::from_secs(self.timeout),
@@ -265,6 +271,44 @@ mod tests {
         ];
         for case in cases {
             let actual = parse(case.args).map(|cli| compression(&cli));
+            assert_eq!(actual, case.expected, "{:?}", case.args);
+        }
+    }
+
+    #[test]
+    fn order_defaults_to_large_seed() {
+        struct Case {
+            args: &'static [&'static str],
+            expected: Option<Order>,
+        }
+        let cases = [
+            Case {
+                args: &[],
+                expected: Some(Order::LargeSeed),
+            },
+            Case {
+                args: &["--order", "random"],
+                expected: Some(Order::Random),
+            },
+            Case {
+                args: &["--order", "seed"],
+                expected: Some(Order::Seed),
+            },
+            Case {
+                args: &["--order", "large-seed"],
+                expected: Some(Order::LargeSeed),
+            },
+            Case {
+                args: &["--order", "spread"],
+                expected: Some(Order::Spread),
+            },
+            Case {
+                args: &["--order", "sorted"],
+                expected: None,
+            },
+        ];
+        for case in cases {
+            let actual = parse(case.args).map(|cli| cli.order);
             assert_eq!(actual, case.expected, "{:?}", case.args);
         }
     }

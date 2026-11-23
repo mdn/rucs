@@ -18,6 +18,7 @@ pub use base64::Engine;
 pub use base64::engine::general_purpose::STANDARD;
 pub use flate2::read::GzDecoder;
 pub use rucs::limiter::Bounds;
+pub use rucs::order::Order;
 pub use rucs::{Compression, Config, run};
 
 pub const MAX_THROTTLES_PER_OBJECT: usize = 3;
@@ -45,6 +46,14 @@ pub struct Bucket {
     pub retry_after_zero_once: bool,
     /// Answers each object's first request with this status.
     pub fail_once_with: Option<StatusCode>,
+}
+
+impl Bucket {
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<_> = self.objects.lock().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
 }
 
 pub async fn put_object(
@@ -124,6 +133,7 @@ pub fn config(source: &Path, endpoint: String) -> Config {
         compression: Compression::Gzip(6),
         crc32c: true,
         concurrency: Bounds::new(64, 2, 128).unwrap(),
+        order: Order::Random,
         max_attempts: 10,
         backoff_base: Duration::from_millis(5),
         timeout: Duration::from_secs(10),

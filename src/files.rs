@@ -6,9 +6,16 @@ use walkdir::WalkDir;
 pub(crate) struct Found {
     pub(crate) path: PathBuf,
     pub(crate) key: String,
+    /// 0 unless sizes were asked for.
+    pub(crate) size: u64,
 }
 
-pub(crate) fn collect_files(source: &Path) -> Result<Vec<Found>> {
+/// The part of `key` before its last `/`, empty at the root.
+pub(crate) fn folder(key: &str) -> &str {
+    key.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+pub(crate) fn collect_files(source: &Path, sizes: bool) -> Result<Vec<Found>> {
     if !source.is_dir() {
         bail!("{} is not a directory", source.display());
     }
@@ -29,9 +36,11 @@ pub(crate) fn collect_files(source: &Path) -> Result<Vec<Found>> {
             })
             .collect::<Result<Vec<_>>>()?
             .join("/");
+        let size = if sizes { entry.metadata()?.len() } else { 0 };
         files.push(Found {
             path: entry.into_path(),
             key,
+            size,
         });
     }
     Ok(files)
