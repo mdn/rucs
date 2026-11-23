@@ -12,14 +12,25 @@ async fn backs_off_and_completes_when_throttled() {
         capacity: Some(0),
         ..Default::default()
     });
-    let uploaded = run(config(source.path(), serve(Arc::clone(&bucket)).await))
+    let summary = run(config(source.path(), serve(Arc::clone(&bucket)).await))
         .await
         .unwrap();
 
-    assert_eq!(uploaded, 600);
+    assert_eq!(summary.upload.files, 600);
+    assert_eq!(summary.upload.failed, 0);
     assert_eq!(bucket.objects.lock().unwrap().len(), 600);
-    let throttled: usize = bucket.throttled.lock().unwrap().values().sum();
-    assert_eq!(throttled, 600 * MAX_THROTTLES_PER_OBJECT);
+    assert_eq!(
+        summary.upload.retries,
+        600 * MAX_THROTTLES_PER_OBJECT as u64
+    );
+    assert_eq!(
+        summary.upload.retry_causes.get("429"),
+        Some(&summary.upload.retries)
+    );
+    assert!(
+        summary.upload.limit_decreases > 0,
+        "expected the limit to drop"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -76,12 +87,12 @@ async fn retries_after_zero_retry_after() {
         retry_after_zero_once: true,
         ..Default::default()
     });
-    let uploaded = run(config(source.path(), serve(Arc::clone(&bucket)).await))
+    let summary = run(config(source.path(), serve(Arc::clone(&bucket)).await))
         .await
         .unwrap();
 
-    assert_eq!(uploaded, 20);
-    assert_eq!(bucket.objects.lock().unwrap().len(), 20);
+    assert_eq!(summary.upload.files, 20);
+    assert_eq!(summary.upload.retry_causes.get("429"), Some(&20));
 }
 
 #[tokio::test(flavor = "multi_thread")]

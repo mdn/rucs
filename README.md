@@ -8,11 +8,12 @@ Rust Uploader for Cloud Storage: uploads a directory to Google Cloud Storage.
 - Sends the CRC32C of each stored body (`x-goog-hash`), so Cloud Storage rejects corrupted uploads; `--no-crc32c` disables it.
 - Grows concurrency after an error-free window, cuts it to 3/4 (at most once per 3 s) on 408/409/412/429/5xx responses, timeouts, and connection resets.
 - Retries each object with jittered exponential backoff, honouring `Retry-After`, and aborts on 401/403/404.
+- Reports files/s and MB/s every few seconds, optionally as CSV via `--stats-file`.
 
 ## Usage
 
 ```sh
-rucs <source-dir> gs://<bucket>/<prefix> --cache-control "public, max-age=3600"
+rucs <source-dir> gs://<bucket>/<prefix> --cache-control "public, max-age=3600" --stats-file stats.csv
 ```
 
 See `rucs --help` for all options.
@@ -27,7 +28,7 @@ Uploading needs `storage.objects.create`, plus `storage.objects.delete` to overw
 
 ### Output and exit status
 
-The number of uploaded files goes to standard output, errors to standard error.
+Progress samples and the final summary go to standard output, errors and the first retry of each kind to standard error.
 
 | Exit status | Meaning                                     |
 | ----------- | ------------------------------------------- |

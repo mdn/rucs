@@ -43,6 +43,8 @@ pub struct Bucket {
     pub reject_all_with: Option<StatusCode>,
     /// Answers each object's first request with `429` and `Retry-After: 0`.
     pub retry_after_zero_once: bool,
+    /// Answers each object's first request with this status.
+    pub fail_once_with: Option<StatusCode>,
 }
 
 pub async fn put_object(
@@ -60,6 +62,14 @@ pub async fn put_object(
         if *count == 0 {
             *count += 1;
             return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")]).into_response();
+        }
+    }
+    if let Some(status) = bucket.fail_once_with {
+        let mut throttled = bucket.throttled.lock().unwrap();
+        let count = throttled.entry(key.clone()).or_default();
+        if *count == 0 {
+            *count += 1;
+            return status.into_response();
         }
     }
     let in_flight = bucket.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -117,6 +127,8 @@ pub fn config(source: &Path, endpoint: String) -> Config {
         max_attempts: 10,
         backoff_base: Duration::from_millis(5),
         timeout: Duration::from_secs(10),
+        stats_interval: Duration::from_millis(100),
+        stats_file: None,
     }
 }
 

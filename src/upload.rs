@@ -1,26 +1,50 @@
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use reqwest::Method;
 use reqwest::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
+use tokio::sync::oneshot;
 
 use crate::files::Found;
 use crate::payload::Prepare;
 use crate::request::{Shared, object_url, send};
+use crate::stats::{self, UploadTotals};
 use crate::tasks::run_all;
 
-/// Uploads `files`, and fails if any upload failed.
-pub(crate) async fn upload_all(shared: &Arc<Shared>, files: Vec<Found>) -> Result<()> {
-    let total = files.len();
+/// Uploads `files` while reporting throughput; the inner result fails if any upload failed.
+pub(crate) async fn upload_all(
+    shared: &Arc<Shared>,
+    files: Vec<Found>,
+    csv: Option<BufWriter<File>>,
+) -> Result<(UploadTotals, Result<()>)> {
+    let (stop, stopped) = oneshot::channel();
+    let reporter = tokio::spawn(stats::report(
+        Arc::clone(&shared.stats),
+        Arc::clone(&shared.limiter),
+        shared.config.stats_interval,
+        csv,
+        stopped,
+    ));
+
     let finished = run_all(shared, files, |shared, file| async move {
-        upload(&shared, &file.path, &file.key)
-            .await
-            .with_context(|| file.key)
+        let result = upload(&shared, &file.path, &file.key).await;
+        if result.is_err() {
+            shared.stats.failed();
+        }
+        result.with_context(|| file.key)
     })
     .await;
-    finished.into_result(|failed| format!("{failed} of {total} uploads failed"))?;
-    Ok(())
+
+    let _ = stop.send(());
+    let upload = reporter.await?;
+    let total = shared.stats.total_files;
+    let finished = finished
+        .into_result(|failed| format!("{failed} of {total} uploads failed"))
+        .map(drop);
+    Ok((upload, finished))
 }
 
 async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
@@ -56,5 +80,9 @@ async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
         }
         request
     })
-    .await
+    .await?;
+    shared
+        .stats
+        .uploaded(payload.raw_len, payload.body.len() as u64);
+    Ok(())
 }

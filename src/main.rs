@@ -62,6 +62,14 @@ struct Cli {
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 
+    /// Seconds between throughput samples.
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+    stats_interval: u64,
+
+    /// Write the throughput samples to this CSV file.
+    #[arg(long)]
+    stats_file: Option<PathBuf>,
+
     /// Cloud Storage endpoint (XML and JSON API).
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     endpoint: String,
@@ -140,14 +148,16 @@ impl Cli {
             max_attempts: self.max_attempts,
             backoff_base: DEFAULT_BACKOFF_BASE,
             timeout: Duration::from_secs(self.timeout),
+            stats_interval: Duration::from_secs(self.stats_interval),
+            stats_file: self.stats_file,
         })
     }
 }
 
 async fn main_inner() -> Result<()> {
     let config = Cli::parse().into_config().await?;
-    let uploaded = run(config).await?;
-    println!("Uploaded {uploaded} files");
+    let summary = run(config).await?;
+    println!("{summary}");
     Ok(())
 }
 
@@ -301,6 +311,14 @@ mod tests {
             Case {
                 args: &["--max-concurrency", "0"],
                 valid: false,
+            },
+            Case {
+                args: &["--stats-interval", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--stats-interval", "1"],
+                valid: true,
             },
             Case {
                 args: &["--zstd-level", "0"],

@@ -76,7 +76,7 @@ async fn uploads_with_the_given_token_and_exits_0() {
 
     let (code, stdout, stderr) = text(&output);
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(stdout.contains("Uploaded 2 files"), "{stdout}");
+    assert!(stdout.contains("Uploaded 2 files (0 failed)"), "{stdout}");
     let expected = ["deployments/1/docs/index.html", "deployments/1/robots.txt"]
         .map(|key| (key.to_owned(), "Bearer secret".to_owned()));
     assert_eq!(*bucket.objects.lock().unwrap(), BTreeMap::from(expected));

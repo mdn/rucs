@@ -7,12 +7,18 @@ async fn uploads_tree_with_metadata() {
     let source = tempfile::tempdir().unwrap();
     write_files(source.path(), 50);
     std::fs::write(source.path().join("logo.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_file = stats_dir.path().join("stats.csv");
 
     let bucket = Arc::new(Bucket::default());
-    let config = config(source.path(), serve(Arc::clone(&bucket)).await);
-    let uploaded = run(config).await.unwrap();
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.stats_file = Some(stats_file.clone());
+    let summary = run(config).await.unwrap();
 
-    assert_eq!(uploaded, 51);
+    assert_eq!(summary.upload.files, 51);
+    assert_eq!(summary.upload.failed, 0);
+    assert_eq!(summary.upload.retries, 0);
+    assert!(summary.upload.wire_bytes < summary.upload.raw_bytes);
 
     let objects = bucket.objects.lock().unwrap();
     assert_eq!(objects.len(), 51);
@@ -41,6 +47,9 @@ async fn uploads_tree_with_metadata() {
             "{key}"
         );
     }
+
+    let csv = std::fs::read_to_string(&stats_file).unwrap();
+    assert!(csv.starts_with("elapsed_s,files,files_per_s,wire_mb_per_s,raw_mb_per_s,"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -76,9 +85,9 @@ async fn uploads_symlinked_files() {
     let bucket = Arc::new(Bucket::default());
     let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
     config.compression = Compression::None;
-    let uploaded = run(config).await.unwrap();
+    let summary = run(config).await.unwrap();
 
-    assert_eq!(uploaded, 1);
+    assert_eq!(summary.upload.files, 1);
     let objects = bucket.objects.lock().unwrap();
     assert_eq!(&objects["deployments/1/link.txt"].body[..], b"linked");
 }

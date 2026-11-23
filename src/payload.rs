@@ -17,6 +17,7 @@ const INCOMPRESSIBLE: &[&str] = &[
 
 pub(crate) struct Payload {
     pub(crate) body: Bytes,
+    pub(crate) raw_len: u64,
     /// `Content-Encoding` of `body`, if compressed.
     pub(crate) encoding: Option<&'static str>,
     /// Base64 big-endian CRC32C of `body`, as expected by `x-goog-hash`.
@@ -49,6 +50,7 @@ impl Prepare {
         } = self;
         let path = path.as_path();
         let raw = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let raw_len = raw.len() as u64;
         let compression = if should_compress(path) {
             compression
         } else {
@@ -69,6 +71,7 @@ impl Prepare {
         Ok(Payload {
             crc32c: crc32c.then(|| checksum(&body)),
             body: body.into(),
+            raw_len,
             encoding,
         })
     }
