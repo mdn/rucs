@@ -171,7 +171,10 @@ pub(crate) async fn send(shared: &Shared, build: impl Fn() -> RequestBuilder) ->
                 reason,
                 after,
             } => {
-                shared.limiter.on_backpressure(generation);
+                // Losing a race to create the parent folder is not overload.
+                if cause != Cause::Status(StatusCode::CONFLICT) {
+                    shared.limiter.on_backpressure(generation);
+                }
                 last_reason = reason;
                 if attempt + 1 == config.max_attempts {
                     break;
