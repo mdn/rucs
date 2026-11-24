@@ -11,6 +11,11 @@ use rucs::{
     Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, Obsolete, Prefix, Scope, run,
 };
 
+// musl's allocator takes a global lock, which throttles compression on all cores.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Upload a directory to Cloud Storage.
 #[derive(Parser)]
 #[command(version)]
