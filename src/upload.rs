@@ -84,7 +84,7 @@ async fn upload(
         tokio::task::spawn_blocking(move || prepare.run()).await??
     };
     let url = object_url(&shared.remote.base_url, &config.bucket, &config.prefix, key)?;
-    let content_type = mime_guess::from_path(path).first_or_octet_stream();
+    let content_type = mime_guess::from_path(key).first_or_octet_stream();
 
     let cache_control = config.cache_control.as_deref();
     let listed = existing.and_then(|existing| existing.find(key));

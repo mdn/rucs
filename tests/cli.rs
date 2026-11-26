@@ -163,6 +163,102 @@ async fn deletes_unmatched_objects_unless_kept_or_dry_run() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cp_names_objects_after_the_destination_or_the_files() {
+    struct Case {
+        name: &'static str,
+        sources: &'static [&'static str],
+        destination: &'static str,
+        expected: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            name: "object name",
+            sources: &["robots.txt"],
+            destination: "gs://bucket/deployments/1/crawlers.txt",
+            expected: &["deployments/1/crawlers.txt"],
+        },
+        Case {
+            name: "object name at the bucket root",
+            sources: &["robots.txt"],
+            destination: "gs://bucket/crawlers.txt",
+            expected: &["crawlers.txt"],
+        },
+        Case {
+            name: "prefix",
+            sources: &["robots.txt", "docs/index.html"],
+            destination: "gs://bucket/deployments/1/",
+            expected: &["deployments/1/index.html", "deployments/1/robots.txt"],
+        },
+        Case {
+            name: "bucket",
+            sources: &["robots.txt"],
+            destination: "gs://bucket",
+            expected: &["robots.txt"],
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_source(source.path());
+        let bucket = Arc::new(Bucket::default());
+        let endpoint = serve(Arc::clone(&bucket)).await;
+
+        let output = rucs()
+            .arg("cp")
+            .args(case.sources.iter().map(|file| source.path().join(file)))
+            .args([case.destination, "--token", "secret"])
+            .args(["--endpoint", &endpoint])
+            .output()
+            .await
+            .unwrap();
+
+        let (code, _, stderr) = text(&output);
+        assert_eq!(code, Some(0), "{}: {stderr}", case.name);
+        assert_eq!(bucket.keys(), case.expected, "{}", case.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cp_rejects_directories_and_missing_files() {
+    struct Case {
+        name: &'static str,
+        source: &'static str,
+        stderr: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "directory",
+            source: "docs",
+            stderr: "is a directory; use `rucs rsync -r`",
+        },
+        Case {
+            name: "missing file",
+            source: "missing.txt",
+            stderr: "cannot read",
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_source(source.path());
+        let bucket = Arc::new(Bucket::default());
+        let endpoint = serve(Arc::clone(&bucket)).await;
+
+        let output = rucs()
+            .arg("cp")
+            .arg(source.path().join(case.source))
+            .args(["gs://bucket/deployments/1/", "--token", "secret"])
+            .args(["--endpoint", &endpoint])
+            .output()
+            .await
+            .unwrap();
+
+        let (code, _, stderr) = text(&output);
+        assert_eq!(code, Some(1), "{}: {stderr}", case.name);
+        assert!(stderr.contains(case.stderr), "{}: {stderr}", case.name);
+        assert!(bucket.objects.lock().unwrap().is_empty(), "{}", case.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn exits_1_when_the_source_has_no_files() {
     let source = tempfile::tempdir().unwrap();
     std::fs::create_dir(source.path().join("empty")).unwrap();
@@ -405,6 +501,49 @@ async fn rejects_invalid_arguments_before_uploading() {
             args: &["rsync", "-r", "gs://a", "gs://b", "--token", "secret"],
             code: 1,
             stderr: "source must be a local directory",
+        },
+        Case {
+            name: "recursive copy",
+            args: &["cp", "-r", "dir", "gs://bucket/", "--token", "secret"],
+            code: 1,
+            stderr: "cp does not upload directories; use `rucs rsync -r`",
+        },
+        Case {
+            name: "checksums on cp",
+            args: &[
+                "cp",
+                "a",
+                "gs://bucket/",
+                "--skip-unchanged",
+                "--token",
+                "secret",
+            ],
+            code: 2,
+            stderr: "unexpected argument '--skip-unchanged'",
+        },
+        Case {
+            name: "several files as one object",
+            args: &["cp", "a", "b", "gs://bucket/object", "--token", "secret"],
+            code: 1,
+            stderr: "destination must end with / to copy several files",
+        },
+        Case {
+            name: "files with the same name",
+            args: &["cp", "a/x", "b/x", "gs://bucket/", "--token", "secret"],
+            code: 1,
+            stderr: "several sources would be uploaded as x",
+        },
+        Case {
+            name: "copy from a bucket",
+            args: &["cp", "gs://a/object", "gs://b/", "--token", "secret"],
+            code: 1,
+            stderr: "sources must be local files",
+        },
+        Case {
+            name: "copy without destination",
+            args: &["cp", "file"],
+            code: 2,
+            stderr: "Usage:",
         },
         Case {
             name: "destination with parent segment",

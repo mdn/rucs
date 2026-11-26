@@ -20,7 +20,7 @@ pub use base64::engine::general_purpose::STANDARD;
 pub use flate2::read::GzDecoder;
 pub use rucs::limiter::Bounds;
 pub use rucs::order::Order;
-pub use rucs::{Compression, Config, DeleteUnmatched, Deletion, Prefix, run};
+pub use rucs::{Compression, Config, DeleteUnmatched, Deletion, Prefix, Source, run};
 
 pub const MAX_THROTTLES_PER_OBJECT: usize = 3;
 
@@ -325,7 +325,7 @@ pub async fn serve(bucket: Arc<Bucket>) -> String {
 
 pub fn config(source: &Path, endpoint: String) -> Config {
     Config {
-        source: source.to_owned(),
+        source: Source::Directory(source.to_owned()),
         bucket: "bucket".into(),
         prefix: "deployments/1".into(),
         endpoint,
