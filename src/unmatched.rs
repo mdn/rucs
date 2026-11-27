@@ -33,10 +33,18 @@ struct Listing {
     next_page_token: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Listed {
-    name: String,
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Listed {
+    pub(crate) name: String,
     generation: String,
+    // Only listed with `Config::skip_unchanged`.
+    /// Decimal string, as the JSON API returns it.
+    pub(crate) size: Option<String>,
+    pub(crate) crc32c: Option<String>,
+    pub(crate) content_encoding: Option<String>,
+    pub(crate) content_type: Option<String>,
+    pub(crate) cache_control: Option<String>,
 }
 
 /// An object to delete, with the URL its name was checked against.
@@ -93,9 +101,14 @@ async fn list_objects(shared: &Shared, prefix: &str, range: &Range) -> Result<Ve
             .extend(["storage", "v1", "b", &config.bucket, "o"]);
         {
             let mut query = url.query_pairs_mut();
+            let fields = if config.skip_unchanged {
+                "items(name,generation,size,crc32c,contentEncoding,contentType,cacheControl),nextPageToken"
+            } else {
+                "items(name,generation),nextPageToken"
+            };
             query
                 .append_pair("prefix", prefix)
-                .append_pair("fields", "items(name,generation),nextPageToken")
+                .append_pair("fields", fields)
                 .append_pair("maxResults", &LIST_PAGE_SIZE.to_string());
             if let Some(start) = &range.start {
                 query.append_pair("startOffset", start);
@@ -142,14 +155,67 @@ async fn delete_object(shared: &Shared, object: &Unmatched) -> Result<Deleted> {
     })
 }
 
-/// Lists the objects under the destination prefix that `expected` (the uploaded keys) and `options.keep` do not cover.
-pub(crate) async fn list_unmatched(
+/// Every object under the destination, sorted and deduplicated by name.
+pub(crate) struct Destination {
+    /// Object name prefix of the destination, empty for a whole bucket.
+    prefix: String,
+    objects: Vec<Listed>,
+}
+
+impl Destination {
+    /// The object that uploading `key` would replace.
+    pub(crate) fn find(&self, key: &str) -> Option<&Listed> {
+        let name = format!("{}{key}", self.prefix);
+        let index = self
+            .objects
+            .binary_search_by(|listed| listed.name.as_str().cmp(&name))
+            .ok()?;
+        Some(&self.objects[index])
+    }
+
+    /// The objects that `expected` (the uploaded keys) and `options.keep` do not cover.
+    pub(crate) fn unmatched(
+        &self,
+        shared: &Shared,
+        options: &DeleteUnmatched,
+        expected: &HashSet<String>,
+    ) -> Vec<Unmatched> {
+        let config = &shared.config;
+        self.objects
+            .iter()
+            .filter(|object| {
+                // Folder placeholders hold no content.
+                !object.name.ends_with('/')
+                    && object.name.strip_prefix(&self.prefix).is_some_and(|key| {
+                        !key.is_empty() && !expected.contains(key) && !is_kept(key, &options.keep)
+                    })
+            })
+            .filter_map(|object| {
+                let url = object_url(&shared.remote.base_url, &config.bucket, "", &object.name);
+                match url {
+                    Ok(url) => Some(Unmatched {
+                        name: object.name.clone(),
+                        generation: object.generation.clone(),
+                        url,
+                    }),
+                    Err(error) => {
+                        eprintln!("warning: not deleting {}: {error}", object.name);
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// Lists every object under the destination.
+///
+/// `expected` (the keys to upload) only decides where to split the listing into ranges.
+pub(crate) async fn list_destination(
     shared: &Arc<Shared>,
-    options: &DeleteUnmatched,
     expected: &HashSet<String>,
-) -> Result<Vec<Unmatched>> {
-    let config = &shared.config;
-    let prefix = match config.prefix.as_str() {
+) -> Result<Destination> {
+    let prefix = match shared.config.prefix.as_str() {
         "" => String::new(),
         prefix => format!("{prefix}/"),
     };
@@ -170,37 +236,11 @@ pub(crate) async fn list_unmatched(
         bail!("listing aborted");
     }
 
-    let mut unmatched: Vec<Listed> = listed
-        .into_iter()
-        .flatten()
-        .filter(|object| {
-            // Folder placeholders hold no content.
-            !object.name.ends_with('/')
-                && object.name.strip_prefix(&prefix).is_some_and(|key| {
-                    !key.is_empty() && !expected.contains(key) && !is_kept(key, &options.keep)
-                })
-        })
-        .collect();
-    unmatched.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut objects: Vec<Listed> = listed.into_iter().flatten().collect();
+    objects.sort_by(|a, b| a.name.cmp(&b.name));
     // A server that ignores the offsets returns every object once per range.
-    unmatched.dedup_by(|a, b| a.name == b.name);
-    Ok(unmatched
-        .into_iter()
-        .filter_map(|object| {
-            let url = object_url(&shared.remote.base_url, &config.bucket, "", &object.name);
-            match url {
-                Ok(url) => Some(Unmatched {
-                    name: object.name,
-                    generation: object.generation,
-                    url,
-                }),
-                Err(error) => {
-                    eprintln!("warning: not deleting {}: {error}", object.name);
-                    None
-                }
-            }
-        })
-        .collect())
+    objects.dedup_by(|a, b| a.name == b.name);
+    Ok(Destination { prefix, objects })
 }
 
 fn announce(verb: &str, prefix: &str, unmatched: &[Unmatched]) {

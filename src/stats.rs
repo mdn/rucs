@@ -23,11 +23,13 @@ pub struct Stats {
     retries: AtomicU64,
     retry_causes: Mutex<BTreeMap<String, u64>>,
     failed: AtomicU64,
+    unchanged: AtomicU64,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Snapshot {
     files: u64,
+    unchanged: u64,
     raw_bytes: u64,
     wire_bytes: u64,
 }
@@ -37,7 +39,7 @@ struct Snapshot {
 pub struct PhaseTimes {
     /// Walking the source and preparing the file list.
     pub collect: Duration,
-    /// Listing the destination for unmatched objects, alongside the upload.
+    /// Listing the destination for unmatched objects, alongside the upload, or before it with `skip_unchanged`.
     pub list: Duration,
     /// Deleting the unmatched objects.
     pub delete: Duration,
@@ -48,6 +50,8 @@ pub struct PhaseTimes {
 pub struct UploadTotals {
     pub files: u64,
     pub failed: u64,
+    /// Skipped because the destination already holds the same object.
+    pub unchanged: u64,
     pub raw_bytes: u64,
     pub wire_bytes: u64,
     pub retries: u64,
@@ -95,9 +99,14 @@ impl Stats {
         self.failed.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn unchanged(&self) {
+        self.unchanged.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             files: self.files.load(Ordering::Relaxed),
+            unchanged: self.unchanged.load(Ordering::Relaxed),
             raw_bytes: self.raw_bytes.load(Ordering::Relaxed),
             wire_bytes: self.wire_bytes.load(Ordering::Relaxed),
         }
@@ -110,6 +119,7 @@ impl UploadTotals {
         let mut totals = Self {
             files: total.files,
             failed: stats.failed.load(Ordering::Relaxed),
+            unchanged: stats.unchanged.load(Ordering::Relaxed),
             raw_bytes: total.raw_bytes,
             wire_bytes: total.wire_bytes,
             retries: stats.retries.load(Ordering::Relaxed),
@@ -143,6 +153,17 @@ impl UploadTotals {
     }
 }
 
+fn write_unchanged(f: &mut std::fmt::Formatter<'_>, upload: &UploadTotals) -> std::fmt::Result {
+    if upload.unchanged > 0 {
+        write!(
+            f,
+            "\n  unchanged: {} files already in the destination",
+            upload.unchanged
+        )?;
+    }
+    Ok(())
+}
+
 impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let upload = &self.upload;
@@ -153,6 +174,7 @@ impl std::fmt::Display for Summary {
                 upload.files,
                 self.phases.collect.as_secs_f64()
             )?;
+            write_unchanged(f, upload)?;
             if let Some(deletion) = &self.deletion {
                 write!(
                     f,
@@ -210,6 +232,7 @@ impl std::fmt::Display for Summary {
                 .join(", ");
             write!(f, "\n  retry causes: {causes}")?;
         }
+        write_unchanged(f, upload)?;
         if let Some(deletion) = &self.deletion {
             write!(
                 f,
@@ -231,6 +254,9 @@ struct Sample {
     #[serde(serialize_with = "one_decimal")]
     elapsed_s: f64,
     files: u64,
+    /// Uploaded and unchanged files, which reaches `total_files` when done.
+    #[serde(skip)]
+    done: u64,
     #[serde(skip)]
     total_files: u64,
     #[serde(serialize_with = "one_decimal")]
@@ -252,6 +278,7 @@ struct Sample {
 struct SummaryRecord<'a> {
     files: u64,
     failed: u64,
+    unchanged: u64,
     raw_bytes: u64,
     wire_bytes: u64,
     retries: u64,
@@ -288,6 +315,7 @@ impl<'a> From<&'a Summary> for SummaryRecord<'a> {
         Self {
             files: upload.files,
             failed: upload.failed,
+            unchanged: upload.unchanged,
             raw_bytes: upload.raw_bytes,
             wire_bytes: upload.wire_bytes,
             retries: upload.retries,
@@ -337,7 +365,7 @@ impl std::fmt::Display for Sample {
             f,
             "[{:6.0}s] {}/{} files | {:5.0} files/s | {:6.2} MB/s wire ({:6.2} MB/s raw) | in flight {}/{} | retries {} | decreases {} | failed {}",
             self.elapsed_s,
-            self.files,
+            self.done,
             self.total_files,
             self.files_per_s,
             self.wire_mb_per_s,
@@ -389,6 +417,7 @@ impl Sampler {
         Sample {
             elapsed_s: now.duration_since(self.start).as_secs_f64(),
             files: current.files,
+            done: current.files + current.unchanged,
             total_files: stats.total_files,
             files_per_s,
             wire_mb_per_s,
@@ -490,6 +519,7 @@ mod tests {
             upload: UploadTotals {
                 files,
                 failed,
+                unchanged: 0,
                 raw_bytes: 0,
                 wire_bytes: 0,
                 retries: 0,
@@ -622,10 +652,60 @@ mod tests {
         assert_eq!(value["delete_s"], 4.3);
     }
 
+    #[test]
+    fn summary_reports_unchanged_files_only_when_there_are_any() {
+        struct Case {
+            name: &'static str,
+            unchanged: u64,
+            dry_run: bool,
+            expected: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "uploaded",
+                unchanged: 4,
+                dry_run: false,
+                expected: "\n  unchanged: 4 files already in the destination",
+            },
+            Case {
+                name: "dry run",
+                unchanged: 4,
+                dry_run: true,
+                expected: "\n  unchanged: 4 files already in the destination",
+            },
+            Case {
+                name: "none uploaded",
+                unchanged: 0,
+                dry_run: false,
+                expected: "",
+            },
+            Case {
+                name: "none in dry run",
+                unchanged: 0,
+                dry_run: true,
+                expected: "",
+            },
+        ];
+        for case in cases {
+            let mut summary = summary_with(10, 0);
+            summary.dry_run = case.dry_run;
+            summary.upload.unchanged = case.unchanged;
+            let text = summary.to_string();
+            assert_eq!(
+                text.contains("unchanged"),
+                case.unchanged > 0,
+                "{}: {text}",
+                case.name
+            );
+            assert!(text.contains(case.expected), "{}: {text}", case.name);
+        }
+    }
+
     fn sample() -> Sample {
         Sample {
             elapsed_s: 12.34,
             files: 500,
+            done: 500,
             total_files: 1000,
             files_per_s: 41.66,
             wire_mb_per_s: 1.2345,
@@ -688,6 +768,7 @@ mod tests {
                 "type": "summary",
                 "files": 18,
                 "failed": 2,
+                "unchanged": 0,
                 "raw_bytes": 3_000_000,
                 "wire_bytes": 1_234_567,
                 "retries": 5,

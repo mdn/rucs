@@ -39,7 +39,7 @@ use limiter::Limiter;
 use order::Order;
 use request::{Remote, Shared, object_url};
 use stats::{PhaseTimes, Stats, StatsLog, Summary, UploadTotals};
-use unmatched::{delete_unmatched, list_unmatched, report_unmatched};
+use unmatched::{delete_unmatched, list_destination, report_unmatched};
 use upload::upload_all;
 
 const CUT_INTERVAL: Duration = Duration::from_secs(3);
@@ -51,7 +51,7 @@ pub async fn run(config: Config) -> Result<Summary> {
     let collecting = Instant::now();
     let (source, order) = (config.source.clone(), config.order);
     let files = tokio::task::spawn_blocking(move || arranged_files(&source, order)).await??;
-    let phases = PhaseTimes {
+    let mut phases = PhaseTimes {
         collect: collecting.elapsed(),
         ..PhaseTimes::default()
     };
@@ -72,26 +72,50 @@ pub async fn run(config: Config) -> Result<Summary> {
         abort: AtomicBool::new(false),
     });
 
-    let unmatched = shared.config.delete_unmatched.as_ref().map(|options| {
-        let expected: HashSet<String> = files.iter().map(|file| file.key.clone()).collect();
-        (options, expected)
-    });
-    // Uploaded keys are expected, so it's safe to list while we upload
-    let listing = async {
-        let (options, expected) = unmatched.as_ref()?;
+    let delete = shared.config.delete_unmatched.as_ref();
+    let skip_unchanged = shared.config.skip_unchanged;
+    let expected: HashSet<String> = if skip_unchanged || delete.is_some() {
+        files.iter().map(|file| file.key.clone()).collect()
+    } else {
+        HashSet::new()
+    };
+    let list = || async {
         let list_started_at = Instant::now();
-        let listed = list_unmatched(&shared, options, expected).await;
-        Some((listed, list_started_at.elapsed()))
+        let listed = list_destination(&shared, &expected).await.map(Arc::new);
+        (listed, list_started_at.elapsed())
+    };
+
+    // The upload compares against the listing, so it has to come first.
+    let up_front = if skip_unchanged {
+        let (listed, time) = list().await;
+        if let Err(error) = &listed {
+            eprintln!("warning: listing failed, uploading every file: {error:#}");
+        }
+        phases.list = time;
+        Some((listed, time))
+    } else {
+        None
+    };
+    let existing = up_front
+        .as_ref()
+        .and_then(|(listed, _)| listed.as_ref().ok().cloned());
+    // Uploaded keys are expected, so it's safe to list while we upload
+    let alongside = async {
+        match delete {
+            Some(_) if !skip_unchanged => Some(list().await),
+            _ => None,
+        }
     };
     let dry_run = shared.config.dry_run;
-    let (upload, mut stats_log, listed) = if dry_run {
+    let (upload, mut stats_log, alongside) = if dry_run && !skip_unchanged {
         let upload = UploadTotals {
             files: files.len() as u64,
             ..UploadTotals::default()
         };
-        (upload, stats_log, listing.await)
+        (upload, stats_log, alongside.await)
     } else {
-        let (uploaded, listed) = tokio::join!(upload_all(&shared, files, stats_log), listing);
+        let (uploaded, alongside) =
+            tokio::join!(upload_all(&shared, files, stats_log, existing), alongside);
         let (upload, mut stats_log, finished) = uploaded?;
         if let Err(error) = finished {
             let summary = Summary {
@@ -104,7 +128,7 @@ pub async fn run(config: Config) -> Result<Summary> {
             stats_log.finish();
             return Err(anyhow!("{error}\n\n{summary}"));
         }
-        (upload, stats_log, listed)
+        (upload, stats_log, alongside)
     };
     let mut summary = Summary {
         upload,
@@ -112,13 +136,19 @@ pub async fn run(config: Config) -> Result<Summary> {
         phases,
         dry_run,
     };
-    if let Some((listed, list_time)) = listed {
+    if let (Some((listed, list_time)), Some(options)) = (up_front.or(alongside), delete) {
         summary.phases.list = list_time;
         let prefix = &shared.config.prefix;
         let delete_started_at = Instant::now();
         let deletion = match listed {
-            Ok(unmatched) if dry_run => Ok(report_unmatched(prefix, &unmatched)),
-            Ok(unmatched) => delete_unmatched(&shared, prefix, unmatched).await,
+            Ok(listed) => {
+                let unmatched = listed.unmatched(&shared, options, &expected);
+                if dry_run {
+                    Ok(report_unmatched(prefix, &unmatched))
+                } else {
+                    delete_unmatched(&shared, prefix, unmatched).await
+                }
+            }
             Err(error) => Err(error),
         };
         summary.phases.delete = delete_started_at.elapsed();
