@@ -11,7 +11,7 @@ Rust Uploader for Cloud Storage: uploads a directory or single files to Google C
 - With `--delete-unmatched-destination-objects`, deletes the objects at the destination that were not uploaded, but only after every upload succeeded (see below).
 - With `--skip-unchanged`, skips files that the destination already holds unchanged (see below).
 - Reports files/s and MB/s every few seconds, optionally as JSON Lines via `--stats-file`.
-- `rucs rsync` uploads to several destinations at once, reading and compressing each file only once (see below).
+- Uploads to several destinations at once, reading and compressing each file only once (see below).
 
 ## Usage
 
@@ -73,6 +73,7 @@ rucs rsync -r <source-dir> gs://<bucket>/<prefix> --skip-unchanged
 ```sh
 rucs cp <file> gs://<bucket>/<object>
 rucs cp <file>... gs://<bucket>/<prefix>/
+rucs cp <file>... gs://<bucket-1>/<prefix>/ gs://<bucket-2>/<prefix>/
 ```
 
 `rucs cp` uploads single files, with the options of `rucs rsync` except those for deleting, `--skip-unchanged` and `--dry-run`. It takes its arguments from `gcloud storage cp`, and rejects directories (use `rucs rsync -r`) and sources that are not local files.
@@ -80,6 +81,7 @@ rucs cp <file>... gs://<bucket>/<prefix>/
 - A destination that ends with `/`, or names only a bucket, keeps each file's name.
 - Any other destination is the object name of a single file. Unlike `gcloud storage cp`, this does not depend on whether objects already exist below that name.
 - The `Content-Type` follows the object name.
+- Like `rucs rsync`, it uploads to several destinations at once: the trailing `gs://` arguments are the destinations. They must not overlap, and must name the objects alike (all ending with `/`, or all naming the same object).
 
 See `rucs cp --help` for all options.
 
