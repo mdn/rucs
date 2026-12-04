@@ -10,7 +10,7 @@ use rucs::limiter::Bounds;
 use rucs::order::Order;
 use rucs::{
     Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, DeleteUnmatched, Prefix, Source,
-    run,
+    Target, run,
 };
 
 /// Rust Uploader for Cloud Storage.
@@ -38,8 +38,9 @@ struct Rsync {
     /// Directory to upload.
     source: PathBuf,
 
-    /// Destination, as `gs://<bucket>[/<prefix>]`.
-    destination: String,
+    /// Destinations, as `gs://<bucket>[/<prefix>]`; each receives every file.
+    #[arg(required = true)]
+    destinations: Vec<String>,
 
     /// After a fully successful upload, delete the objects at the destination that were not uploaded.
     #[arg(long)]
@@ -176,7 +177,7 @@ fn is_remote(path: &Path) -> bool {
 
 /// Names the object of each source: the destination itself, or the file name
 /// below it if it ends with `/` or is a whole bucket.
-fn copy_targets(sources: Vec<PathBuf>, destination: &str) -> Result<(String, String, Source)> {
+fn copy_targets(sources: Vec<PathBuf>, destination: &str) -> Result<(Vec<Target>, Source)> {
     if sources.iter().any(|source| is_remote(source)) {
         bail!("sources must be local files");
     }
@@ -210,7 +211,22 @@ fn copy_targets(sources: Vec<PathBuf>, destination: &str) -> Result<(String, Str
         files.push((source, name));
     }
     let prefix = prefix.map_or_else(String::new, |prefix| prefix.as_str().to_owned());
-    Ok((bucket, prefix, Source::Files(files)))
+    let target = Target {
+        bucket,
+        prefix,
+        delete_unmatched: None,
+    };
+    Ok((vec![target], Source::Files(files)))
+}
+
+/// Rejects targets that share objects, which one would overwrite or delete in the other.
+fn check_overlaps(targets: &[Target]) -> Result<()> {
+    for (index, target) in targets.iter().enumerate() {
+        if let Some(other) = targets[..index].iter().find(|other| other.overlaps(target)) {
+            bail!("destinations {other} and {target} overlap");
+        }
+    }
+    Ok(())
 }
 
 async fn gcloud_token() -> Result<String> {
@@ -243,19 +259,26 @@ impl Rsync {
         if is_remote(&self.source) {
             bail!("source must be a local directory");
         }
-        let (bucket, prefix) = parse_destination(&self.destination)?;
-        let target = (
-            bucket,
-            prefix.as_ref().map_or("", Prefix::as_str).to_owned(),
-            Source::Directory(self.source),
-        );
-        let delete_unmatched =
-            self.delete_unmatched_destination_objects
-                .then_some(DeleteUnmatched {
-                    keep: self.keep_unmatched,
-                });
+        let targets = self
+            .destinations
+            .iter()
+            .map(|destination| {
+                let (bucket, prefix) = parse_destination(destination)?;
+                Ok(Target {
+                    bucket,
+                    prefix: prefix.as_ref().map_or("", Prefix::as_str).to_owned(),
+                    delete_unmatched: self.delete_unmatched_destination_objects.then(|| {
+                        DeleteUnmatched {
+                            keep: self.keep_unmatched.clone(),
+                        }
+                    }),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        check_overlaps(&targets)?;
+        let upload = (targets, Source::Directory(self.source));
         self.options
-            .into_config(target, delete_unmatched, self.dry_run, self.skip_unchanged)
+            .into_config(upload, self.dry_run, self.skip_unchanged)
             .await
     }
 }
@@ -265,8 +288,8 @@ impl Cp {
         if self.recursive {
             bail!("cp does not upload directories; use `rucs rsync -r`");
         }
-        let target = copy_targets(self.sources, &self.destination)?;
-        self.options.into_config(target, None, false, false).await
+        let upload = copy_targets(self.sources, &self.destination)?;
+        self.options.into_config(upload, false, false).await
     }
 }
 
@@ -283,8 +306,7 @@ impl Options {
     /// Validates the arguments before falling back to `gcloud` for the token.
     async fn into_config(
         self,
-        (bucket, prefix, source): (String, String, Source),
-        delete_unmatched: Option<DeleteUnmatched>,
+        (targets, source): (Vec<Target>, Source),
         dry_run: bool,
         skip_unchanged: bool,
     ) -> Result<Config> {
@@ -297,8 +319,7 @@ impl Options {
         };
         Ok(Config {
             source,
-            bucket,
-            prefix,
+            targets,
             endpoint: self.endpoint,
             token: token.into(),
             cache_control: self.cache_control,
@@ -311,7 +332,6 @@ impl Options {
             timeout: Duration::from_secs(self.timeout),
             stats_interval: Duration::from_secs(self.stats_interval),
             stats_file: self.stats_file,
-            delete_unmatched,
             dry_run,
             skip_unchanged,
         })
@@ -411,12 +431,13 @@ mod tests {
         for case in cases {
             let sources = case.sources.iter().map(PathBuf::from).collect();
             let actual = copy_targets(sources, case.destination).ok();
-            let actual = actual.as_ref().map(|(_, prefix, source)| {
+            let actual = actual.as_ref().map(|(targets, source)| {
+                let prefix = targets[0].prefix.as_str();
                 let Source::Files(files) = source else {
                     panic!("not files");
                 };
                 let names: Vec<_> = files.iter().map(|(_, name)| name.as_str()).collect();
-                (prefix.as_str(), names)
+                (prefix, names)
             });
             let expected = case
                 .expected
@@ -495,6 +516,61 @@ mod tests {
                 (bucket.as_str(), prefix.as_ref().map_or("", Prefix::as_str))
             });
             assert_eq!(actual, case.expected, "{}", case.destination);
+        }
+    }
+
+    #[test]
+    fn rsync_takes_one_or_more_destinations_that_do_not_overlap() {
+        struct Case {
+            destinations: &'static [&'static str],
+            /// The error, or `None` if accepted.
+            error: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                destinations: &["gs://one/fred"],
+                error: None,
+            },
+            Case {
+                destinations: &["gs://one/fred", "gs://two/fred", "gs://three/fred"],
+                error: None,
+            },
+            Case {
+                destinations: &["gs://one/fred", "gs://one/fred-old"],
+                error: None,
+            },
+            Case {
+                destinations: &["gs://one/fred", "gs://one/fred/"],
+                error: Some("destinations gs://one/fred and gs://one/fred overlap"),
+            },
+            Case {
+                destinations: &["gs://one/fred", "gs://two", "gs://one/fred/static"],
+                error: Some("destinations gs://one/fred and gs://one/fred/static overlap"),
+            },
+            Case {
+                destinations: &["gs://one/fred", "two/fred"],
+                error: Some("destination must start with gs://"),
+            },
+        ];
+        for case in cases {
+            let rsync = Rsync {
+                recursive: true,
+                source: PathBuf::from("dir"),
+                destinations: case.destinations.iter().map(|d| (*d).to_owned()).collect(),
+                delete_unmatched_destination_objects: false,
+                keep_unmatched: Vec::new(),
+                dry_run: false,
+                skip_unchanged: false,
+                options: parse(&["--token", "token"]).unwrap().options,
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let actual = runtime
+                .block_on(rsync.into_config())
+                .err()
+                .map(|error| format!("{error:#}"));
+            assert_eq!(actual.as_deref(), case.error, "{:?}", case.destinations);
         }
     }
 
