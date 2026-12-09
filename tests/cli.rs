@@ -669,7 +669,7 @@ async fn rejects_invalid_arguments_before_uploading() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn falls_back_to_gcloud_without_a_token() {
+async fn falls_back_to_gcloud_for_the_default_endpoint() {
     struct Case {
         name: &'static str,
         /// An empty value counts as no token.
@@ -684,21 +684,21 @@ async fn falls_back_to_gcloud_without_a_token() {
             token: None,
             gcloud: ("FAKE_GCLOUD_TOKEN", "from-gcloud"),
             code: 0,
-            expected: "Bearer from-gcloud",
+            expected: "Would upload 2 files",
         },
         Case {
             name: "empty token",
             token: Some(""),
             gcloud: ("FAKE_GCLOUD_TOKEN", "from-gcloud"),
             code: 0,
-            expected: "Bearer from-gcloud",
+            expected: "Would upload 2 files",
         },
         Case {
             name: "token from the environment",
             token: Some("from-env"),
             gcloud: ("FAKE_GCLOUD_ERROR", "must not be called"),
             code: 0,
-            expected: "Bearer from-env",
+            expected: "Would upload 2 files",
         },
         Case {
             name: "gcloud fails",
@@ -716,6 +716,57 @@ async fn falls_back_to_gcloud_without_a_token() {
         },
     ];
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin");
+    let source = tempfile::tempdir().unwrap();
+    write_source(source.path());
+    for case in cases {
+        // A dry run sends nothing, so the default endpoint is safe to use.
+        let mut command = rsync();
+        command
+            .arg(source.path())
+            .args(["gs://bucket", "--dry-run"])
+            .env("PATH", &fixtures)
+            .env(case.gcloud.0, case.gcloud.1);
+        if let Some(token) = case.token {
+            command.env("GCS_ACCESS_TOKEN", token);
+        }
+        let (code, stdout, stderr) = text(&command.output().await.unwrap());
+
+        assert_eq!(code, Some(case.code), "{}: {stderr}", case.name);
+        let output = if case.code == 0 { stdout } else { stderr };
+        assert!(output.contains(case.expected), "{}: {output}", case.name);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sends_only_a_given_token_to_a_custom_endpoint() {
+    struct Case {
+        name: &'static str,
+        token: Option<&'static str>,
+        code: i32,
+        expected: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "no token",
+            token: None,
+            code: 1,
+            expected: "a custom --endpoint needs --token or GCS_ACCESS_TOKEN",
+        },
+        Case {
+            name: "empty token",
+            token: Some(""),
+            code: 1,
+            expected: "a custom --endpoint needs --token or GCS_ACCESS_TOKEN",
+        },
+        Case {
+            name: "token from the environment",
+            token: Some("from-env"),
+            code: 0,
+            expected: "Bearer from-env",
+        },
+    ];
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin");
     for case in cases {
         let source = tempfile::tempdir().unwrap();
         write_source(source.path());
@@ -727,15 +778,15 @@ async fn falls_back_to_gcloud_without_a_token() {
             .arg(source.path())
             .args(["gs://bucket", "--endpoint", &endpoint])
             .env("PATH", &fixtures)
-            .env(case.gcloud.0, case.gcloud.1);
+            .env("FAKE_GCLOUD_ERROR", "gcloud must not be called");
         if let Some(token) = case.token {
             command.env("GCS_ACCESS_TOKEN", token);
         }
         let (code, _, stderr) = text(&command.output().await.unwrap());
 
         assert_eq!(code, Some(case.code), "{}: {stderr}", case.name);
+        let objects = bucket.objects.lock().unwrap();
         if case.code == 0 {
-            let objects = bucket.objects.lock().unwrap();
             assert_eq!(
                 objects["robots.txt"].authorization.as_deref(),
                 Some(case.expected),
@@ -744,6 +795,69 @@ async fn falls_back_to_gcloud_without_a_token() {
             );
         } else {
             assert!(stderr.contains(case.expected), "{}: {stderr}", case.name);
+            assert!(!stderr.contains("gcloud must not be called"), "{stderr}");
+            assert!(objects.is_empty(), "{}", case.name);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requires_https_unless_the_endpoint_is_loopback() {
+    struct Case {
+        endpoint: &'static str,
+        accepted: bool,
+    }
+    let cases = [
+        Case {
+            endpoint: "http://example.com",
+            accepted: false,
+        },
+        Case {
+            endpoint: "http://10.0.0.1",
+            accepted: false,
+        },
+        Case {
+            endpoint: "http://127.0.0.1:1",
+            accepted: true,
+        },
+        Case {
+            endpoint: "http://localhost:1",
+            accepted: true,
+        },
+        Case {
+            endpoint: "http://[::1]:1",
+            accepted: true,
+        },
+        Case {
+            endpoint: "https://example.com",
+            accepted: true,
+        },
+    ];
+    let source = tempfile::tempdir().unwrap();
+    write_source(source.path());
+    for case in cases {
+        // A dry run sends nothing, so it only fails on the endpoint itself.
+        let output = rsync()
+            .arg(source.path())
+            .args(["gs://bucket", "--dry-run", "--token", "secret"])
+            .args(["--endpoint", case.endpoint])
+            .output()
+            .await
+            .unwrap();
+        let (code, _, stderr) = text(&output);
+
+        assert_eq!(
+            code == Some(0),
+            case.accepted,
+            "{}: {stderr}",
+            case.endpoint
+        );
+        if !case.accepted {
+            assert!(
+                stderr.contains("must use https"),
+                "{}: {stderr}",
+                case.endpoint
+            );
         }
     }
 }
