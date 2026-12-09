@@ -1004,6 +1004,7 @@ dependencies = [
  "crc32c",
  "fastrand",
  "flate2",
+ "httpdate",
  "mime_guess",
  "percent-encoding",
  "reqwest",
