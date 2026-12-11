@@ -21,13 +21,20 @@ async fn uploads_tree_with_metadata() {
 
     let page = &objects["deployments/1/en-us/docs/page 7/index.html"];
     assert_eq!(page.content_type, "text/html");
+    assert_eq!(page.content_encoding.as_deref(), Some("gzip"));
     assert_eq!(page.cache_control.as_deref(), Some("public, max-age=3600"));
-    assert_eq!(&page.body[..], "<p>page 7</p>".repeat(50).as_bytes());
+    let mut html = String::new();
+    GzDecoder::new(&page.body[..])
+        .read_to_string(&mut html)
+        .unwrap();
+    assert_eq!(html, "<p>page 7</p>".repeat(50));
 
     let logo = &objects["deployments/1/logo.png"];
     assert_eq!(logo.content_type, "image/png");
+    assert_eq!(logo.content_encoding, None);
     assert_eq!(&logo.body[..], PNG_SIGNATURE);
 
+    // Computed over the stored (gzipped) bytes.
     for (key, object) in objects.iter() {
         let expected = STANDARD.encode(crc32c::crc32c(&object.body).to_be_bytes());
         assert_eq!(
@@ -155,7 +162,8 @@ async fn skips_symlinks() {
     std::os::unix::fs::symlink(outside.path().join("dir"), source.path().join("dir-link")).unwrap();
 
     let bucket = Arc::new(Bucket::default());
-    let config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.compression = Compression::None;
     let uploaded = run(config).await.unwrap();
 
     assert_eq!(uploaded, 1);
@@ -191,17 +199,34 @@ async fn uploads_when_source_is_a_symlink() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sends_content_length_for_empty_files() {
-    let source = tempfile::tempdir().unwrap();
-    std::fs::write(source.path().join("empty.css"), "").unwrap();
+    struct Case {
+        compression: Compression,
+        file: &'static str,
+    }
+    let cases = [
+        Case {
+            compression: Compression::None,
+            file: "empty.css",
+        },
+        // Already-compressed formats are never gzipped.
+        Case {
+            compression: Compression::Gzip(6),
+            file: "empty.png",
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join(case.file), "").unwrap();
 
-    let bucket = Arc::new(Bucket::default());
-    run(config(source.path(), serve(Arc::clone(&bucket)).await))
-        .await
-        .unwrap();
+        let bucket = Arc::new(Bucket::default());
+        let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+        config.compression = case.compression;
+        run(config).await.unwrap();
 
-    let objects = bucket.objects.lock().unwrap();
-    let object = &objects["deployments/1/empty.css"];
-    assert_eq!(object.content_length.as_deref(), Some("0"));
+        let objects = bucket.objects.lock().unwrap();
+        let object = &objects[&format!("deployments/1/{}", case.file)];
+        assert_eq!(object.content_length.as_deref(), Some("0"), "{}", case.file);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

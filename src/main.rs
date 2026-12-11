@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
-use rucs::{Config, DEFAULT_ENDPOINT, run};
+use rucs::{Compression, Config, DEFAULT_ENDPOINT, run};
 
 /// Rust Uploader for Cloud Storage.
 #[derive(Parser)]
@@ -40,6 +40,14 @@ struct Rsync {
     /// `Cache-Control` value for every object.
     #[arg(long)]
     cache_control: Option<String>,
+
+    /// Store compressible files with zstd at this level (1-22).
+    #[arg(long, value_parser = clap::value_parser!(i32).range(1..=22))]
+    zstd_level: Option<i32>,
+
+    /// Store compressible files with gzip at this level (1-9).
+    #[arg(long, conflicts_with = "zstd_level", value_parser = clap::value_parser!(u32).range(1..=9))]
+    gzip_level: Option<u32>,
 
     /// Do not send the CRC32C of each object for Cloud Storage to verify.
     #[arg(long)]
@@ -78,6 +86,15 @@ fn parse_destination(destination: &str) -> Result<(String, String)> {
     Ok((bucket.to_owned(), trimmed.to_owned()))
 }
 
+/// Files are stored as they are unless a level is given, like `gcloud storage rsync`.
+fn compression(rsync: &Rsync) -> Compression {
+    match (rsync.zstd_level, rsync.gzip_level) {
+        (Some(level), _) => Compression::Zstd(level),
+        (None, Some(level)) => Compression::Gzip(level),
+        (None, None) => Compression::None,
+    }
+}
+
 async fn gcloud_token() -> Result<String> {
     // The Windows SDK ships a batch file, which is only found with its extension.
     let gcloud = if cfg!(windows) {
@@ -113,6 +130,7 @@ impl Rsync {
         {
             bail!("source must be a local directory");
         }
+        let compression = compression(&self);
         let (bucket, prefix) = parse_destination(&self.destination)?;
         let token = match self.token.filter(|token| !token.trim().is_empty()) {
             Some(token) => token,
@@ -125,6 +143,7 @@ impl Rsync {
             endpoint: self.endpoint,
             token: token.into(),
             cache_control: self.cache_control,
+            compression,
             crc32c: !self.no_crc32c,
             concurrency: self.concurrency,
             timeout: Duration::from_secs(self.timeout),
@@ -221,6 +240,48 @@ mod tests {
     }
 
     #[test]
+    fn compression_is_opt_in() {
+        struct Case {
+            args: &'static [&'static str],
+            expected: Option<Compression>,
+        }
+        let cases = [
+            Case {
+                args: &[],
+                expected: Some(Compression::None),
+            },
+            Case {
+                args: &["--zstd-level", "1"],
+                expected: Some(Compression::Zstd(1)),
+            },
+            Case {
+                args: &["--gzip-level", "6"],
+                expected: Some(Compression::Gzip(6)),
+            },
+            Case {
+                args: &["--gzip-level", "0"],
+                expected: None,
+            },
+            Case {
+                args: &["--zstd-level"],
+                expected: None,
+            },
+            Case {
+                args: &["--zstd-level", "3", "--gzip-level", "6"],
+                expected: None,
+            },
+            Case {
+                args: &["--gzip-level", "10"],
+                expected: None,
+            },
+        ];
+        for case in cases {
+            let actual = parse(case.args).map(|rsync| compression(&rsync));
+            assert_eq!(actual, case.expected, "{:?}", case.args);
+        }
+    }
+
+    #[test]
     fn invalid_arguments_are_rejected() {
         struct Case {
             args: &'static [&'static str],
@@ -242,6 +303,14 @@ mod tests {
             Case {
                 args: &["--concurrency", "0"],
                 valid: false,
+            },
+            Case {
+                args: &["--zstd-level", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--zstd-level", "3"],
+                valid: true,
             },
         ];
         for case in cases {
