@@ -20,7 +20,7 @@ pub use base64::engine::general_purpose::STANDARD;
 pub use flate2::read::GzDecoder;
 pub use rucs::limiter::Bounds;
 pub use rucs::order::Order;
-pub use rucs::{Compression, Config, DeleteUnmatched, Deletion, Prefix, Source, run};
+pub use rucs::{Compression, Config, DeleteUnmatched, Deletion, Prefix, Source, Target, run};
 
 pub const MAX_THROTTLES_PER_OBJECT: usize = 3;
 
@@ -323,11 +323,62 @@ pub async fn serve(bucket: Arc<Bucket>) -> String {
     endpoint
 }
 
+/// Serves each bucket under its name, for uploads to several targets.
+pub async fn serve_buckets(buckets: &[(&str, Arc<Bucket>)]) -> String {
+    type Buckets = Arc<HashMap<String, Arc<Bucket>>>;
+    let bucket = |buckets: &Buckets, name: &str| State(Arc::clone(&buckets[name]));
+    let app = Router::new()
+        .route(
+            "/storage/v1/b/{bucket}/o",
+            get(
+                move |State(buckets): State<Buckets>, UrlPath(name): UrlPath<String>, query| async move {
+                    list_objects(bucket(&buckets, &name), UrlPath(name), query).await
+                },
+            ),
+        )
+        .route(
+            "/{bucket}/{*key}",
+            put(
+                move |State(buckets): State<Buckets>,
+                      UrlPath((name, key)): UrlPath<(String, String)>,
+                      headers,
+                      body| async move {
+                    put_object(bucket(&buckets, &name), UrlPath((name, key)), headers, body).await
+                },
+            )
+            .delete(
+                move |State(buckets): State<Buckets>,
+                      UrlPath((name, key)): UrlPath<(String, String)>,
+                      headers| async move {
+                    delete_object(bucket(&buckets, &name), UrlPath((name, key)), headers).await
+                },
+            ),
+        )
+        .with_state(Arc::new(
+            buckets
+                .iter()
+                .map(|(name, bucket)| ((*name).to_owned(), Arc::clone(bucket)))
+                .collect::<HashMap<_, _>>(),
+        ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    endpoint
+}
+
+/// A target below `prefix` in `bucket`, deleting unmatched objects if `unmatched` is given.
+pub fn target(bucket: &str, prefix: &str, unmatched: Option<DeleteUnmatched>) -> Target {
+    Target {
+        bucket: bucket.into(),
+        prefix: prefix.into(),
+        delete_unmatched: unmatched,
+    }
+}
+
 pub fn config(source: &Path, endpoint: String) -> Config {
     Config {
         source: Source::Directory(source.to_owned()),
-        bucket: "bucket".into(),
-        prefix: "deployments/1".into(),
+        targets: vec![target("bucket", "deployments/1", None)],
         endpoint,
         token: "token".into(),
         cache_control: Some("public, max-age=3600".into()),
@@ -340,7 +391,6 @@ pub fn config(source: &Path, endpoint: String) -> Config {
         timeout: Duration::from_secs(10),
         stats_interval: Duration::from_millis(100),
         stats_file: None,
-        delete_unmatched: None,
         dry_run: false,
         skip_unchanged: false,
     }

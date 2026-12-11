@@ -166,7 +166,7 @@ async fn skips_files_in_a_whole_bucket() {
     bucket.seed(&["unrelated.txt"]);
     let endpoint = serve(Arc::clone(&bucket)).await;
     let mut config = checking(source.path(), endpoint);
-    config.prefix = String::new();
+    config.targets[0].prefix = String::new();
 
     let first = run(config.clone()).await.unwrap();
     let second = run(config).await.unwrap();
@@ -204,7 +204,7 @@ async fn fails_after_uploading_when_listing_for_deletion_fails() {
     });
     let endpoint = serve(Arc::clone(&bucket)).await;
     let mut config = checking(source.path(), endpoint);
-    config.delete_unmatched = Some(DeleteUnmatched::default());
+    config.targets[0].delete_unmatched = Some(DeleteUnmatched::default());
 
     let error = format!("{:#}", run(config).await.unwrap_err());
 
@@ -225,7 +225,7 @@ async fn lists_once_when_also_deleting_unmatched_objects() {
     let endpoint = first_run(source.path(), &bucket).await;
     bucket.seed(&["deployments/1/old.txt", "deployments/1/static/old.js"]);
     let mut config = checking(source.path(), endpoint);
-    config.delete_unmatched = Some(DeleteUnmatched::default());
+    config.targets[0].delete_unmatched = Some(DeleteUnmatched::default());
 
     let summary = run(config).await.unwrap();
 

@@ -25,6 +25,14 @@ pub struct Deletion {
     pub changed: u64,
 }
 
+impl std::ops::AddAssign for Deletion {
+    fn add_assign(&mut self, other: Self) {
+        self.found += other.found;
+        self.deleted += other.deleted;
+        self.changed += other.changed;
+    }
+}
+
 #[derive(Deserialize)]
 struct Listing {
     #[serde(default)]
@@ -89,8 +97,14 @@ fn ranges(prefix: &str, expected: &HashSet<String>, size: usize) -> Vec<Range> {
         .collect()
 }
 
-async fn list_objects(shared: &Shared, prefix: &str, range: &Range) -> Result<Vec<Listed>> {
+async fn list_objects(
+    shared: &Shared,
+    target: usize,
+    prefix: &str,
+    range: &Range,
+) -> Result<Vec<Listed>> {
     let config = &shared.config;
+    let bucket = &shared.target(target).bucket;
     let mut objects = Vec::new();
     let mut page_token: Option<String> = None;
     loop {
@@ -98,7 +112,7 @@ async fn list_objects(shared: &Shared, prefix: &str, range: &Range) -> Result<Ve
         url.path_segments_mut()
             .map_err(|()| anyhow!("endpoint cannot be a base URL"))?
             .pop_if_empty()
-            .extend(["storage", "v1", "b", &config.bucket, "o"]);
+            .extend(["storage", "v1", "b", bucket, "o"]);
         {
             let mut query = url.query_pairs_mut();
             let fields = if config.skip_unchanged {
@@ -121,7 +135,7 @@ async fn list_objects(shared: &Shared, prefix: &str, range: &Range) -> Result<Ve
             }
         }
         let request = || shared.remote.request(Method::GET, url.clone());
-        let listed = send(shared, Operation::List, request)
+        let listed = send(shared, target, Operation::List, request)
             .await
             .context("cannot list objects")?;
         let page: Listing = serde_json::from_slice(&listed.body).context("cannot parse listing")?;
@@ -140,8 +154,8 @@ enum Deleted {
     Changed,
 }
 
-async fn delete_object(shared: &Shared, object: &Unmatched) -> Result<Deleted> {
-    let accepted = send(shared, Operation::Delete, || {
+async fn delete_object(shared: &Shared, target: usize, object: &Unmatched) -> Result<Deleted> {
+    let accepted = send(shared, target, Operation::Delete, || {
         shared
             .remote
             .request(Method::DELETE, object.url.clone())
@@ -177,10 +191,11 @@ impl Destination {
     pub(crate) fn unmatched(
         &self,
         shared: &Shared,
+        target: usize,
         options: &DeleteUnmatched,
         expected: &HashSet<String>,
     ) -> Vec<Unmatched> {
-        let config = &shared.config;
+        let bucket = &shared.target(target).bucket;
         self.objects
             .iter()
             .filter(|object| {
@@ -191,7 +206,7 @@ impl Destination {
                     })
             })
             .filter_map(|object| {
-                let url = object_url(&shared.remote.base_url, &config.bucket, "", &object.name);
+                let url = object_url(&shared.remote.base_url, bucket, "", &object.name);
                 match url {
                     Ok(url) => Some(Unmatched {
                         name: object.name.clone(),
@@ -199,7 +214,10 @@ impl Destination {
                         url,
                     }),
                     Err(error) => {
-                        eprintln!("warning: not deleting {}: {error}", object.name);
+                        eprintln!(
+                            "warning: not deleting {}: {error}",
+                            shared.describe_object(target, &object.name)
+                        );
                         None
                     }
                 }
@@ -208,14 +226,15 @@ impl Destination {
     }
 }
 
-/// Lists every object under the destination.
+/// Lists every object under `target`.
 ///
 /// `expected` (the keys to upload) only decides where to split the listing into ranges.
 pub(crate) async fn list_destination(
     shared: &Arc<Shared>,
+    target: usize,
     expected: &HashSet<String>,
 ) -> Result<Destination> {
-    let prefix = match shared.config.prefix.as_str() {
+    let prefix = match shared.target(target).prefix.as_str() {
         "" => String::new(),
         prefix => format!("{prefix}/"),
     };
@@ -224,9 +243,9 @@ pub(crate) async fn list_destination(
     let total = ranges.len();
     let listed = {
         let prefix: Arc<str> = Arc::from(prefix.as_str());
-        run_all(shared, ranges, move |shared, range| {
+        run_all(shared, Some(target), ranges, move |shared, range| {
             let prefix = Arc::clone(&prefix);
-            async move { list_objects(&shared, &prefix, &range).await }
+            async move { list_objects(&shared, target, &prefix, &range).await }
         })
         .await
         .into_result(|failed| format!("listing failed for {failed} of {total} ranges"))?
@@ -243,20 +262,27 @@ pub(crate) async fn list_destination(
     Ok(Destination { prefix, objects })
 }
 
-fn announce(verb: &str, prefix: &str, unmatched: &[Unmatched]) {
-    let location = match prefix {
-        "" => "in the bucket".to_owned(),
-        prefix => format!("under {prefix}/"),
+fn announce(shared: &Shared, target: usize, verb: &str, unmatched: &[Unmatched]) {
+    // Object names alone do not tell the buckets apart.
+    let location = match shared.target(target).prefix.as_str() {
+        "" => shared
+            .label(target)
+            .map_or("in the bucket".to_owned(), |label| format!("in {label}")),
+        prefix => format!("under {}/", shared.describe_object(target, prefix)),
     };
     eprintln!("{verb} {} unmatched objects {location}", unmatched.len());
 }
 
-/// Reports the `unmatched` objects that a dry run would delete, in full and on standard output.
-pub(crate) fn report_unmatched(prefix: &str, unmatched: &[Unmatched]) -> Deletion {
-    announce("would delete", prefix, unmatched);
+/// Reports the `unmatched` objects of `target` that a dry run would delete, in full and on standard output.
+pub(crate) fn report_unmatched(
+    shared: &Shared,
+    target: usize,
+    unmatched: &[Unmatched],
+) -> Deletion {
+    announce(shared, target, "would delete", unmatched);
     // On standard output, so that it can be inspected or piped.
     for object in unmatched {
-        println!("{}", object.name);
+        println!("{}", shared.describe_object(target, &object.name));
     }
     Deletion {
         found: unmatched.len() as u64,
@@ -264,35 +290,38 @@ pub(crate) fn report_unmatched(prefix: &str, unmatched: &[Unmatched]) -> Deletio
     }
 }
 
-/// Deletes the `unmatched` objects.
+/// Deletes the `unmatched` objects of `target`.
 pub(crate) async fn delete_unmatched(
     shared: &Arc<Shared>,
-    prefix: &str,
+    target: usize,
     unmatched: Vec<Unmatched>,
 ) -> Result<Deletion> {
     let mut deletion = Deletion {
         found: unmatched.len() as u64,
         ..Deletion::default()
     };
-    announce("deleting", prefix, &unmatched);
+    announce(shared, target, "deleting", &unmatched);
     for object in unmatched.iter().take(MAX_LISTED_UNMATCHED) {
-        eprintln!("  {}", object.name);
+        eprintln!("  {}", shared.describe_object(target, &object.name));
     }
     if unmatched.len() > MAX_LISTED_UNMATCHED {
         eprintln!("  ... and {} more", unmatched.len() - MAX_LISTED_UNMATCHED);
     }
 
-    let finished = run_all(shared, unmatched, |shared, object| async move {
-        let deleted = delete_object(&shared, &object).await;
-        if let Ok(Deleted::Changed) = deleted {
-            // Cloud Storage also answers 412 under load, so name what is left behind.
-            eprintln!(
-                "warning: not deleted {}: replaced since listing",
-                object.name
-            );
-        }
-        deleted.with_context(|| object.name)
-    })
+    let finished = run_all(
+        shared,
+        Some(target),
+        unmatched,
+        |shared, object| async move {
+            let deleted = delete_object(&shared, target, &object).await;
+            let described = shared.describe_object(target, &object.name);
+            if let Ok(Deleted::Changed) = deleted {
+                // Cloud Storage also answers 412 under load, so name what is left behind.
+                eprintln!("warning: not deleted {described}: replaced since listing");
+            }
+            deleted.with_context(|| described)
+        },
+    )
     .await;
 
     let found = deletion.found;

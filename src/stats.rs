@@ -16,6 +16,7 @@ const MB: f64 = 1_000_000.0;
 
 #[derive(Default)]
 pub struct Stats {
+    /// Files times targets.
     pub total_files: u64,
     files: AtomicU64,
     raw_bytes: AtomicU64,
@@ -70,6 +71,26 @@ pub struct Summary {
     pub phases: PhaseTimes,
     /// Nothing was uploaded or deleted; `upload.files` counts what would be uploaded.
     pub dry_run: bool,
+    /// The number of targets; the counts above add up over all of them.
+    pub targets: usize,
+}
+
+/// The concurrency of every target, added up.
+#[derive(Clone, Copy, Default)]
+struct Concurrency {
+    limit: usize,
+    in_flight: usize,
+    decreases: u64,
+}
+
+impl Concurrency {
+    fn of(limiters: &[Arc<Limiter>]) -> Self {
+        limiters.iter().fold(Self::default(), |sum, limiter| Self {
+            limit: sum.limit + limiter.limit(),
+            in_flight: sum.in_flight + limiter.in_flight(),
+            decreases: sum.decreases + limiter.decreases(),
+        })
+    }
 }
 
 impl Stats {
@@ -114,8 +135,9 @@ impl Stats {
 }
 
 impl UploadTotals {
-    fn new(stats: &Stats, limiter: &Limiter, sampler: &Sampler) -> Self {
+    fn new(stats: &Stats, limiters: &[Arc<Limiter>], sampler: &Sampler) -> Self {
         let total = stats.snapshot();
+        let concurrency = Concurrency::of(limiters);
         let mut totals = Self {
             files: total.files,
             failed: stats.failed.load(Ordering::Relaxed),
@@ -124,8 +146,8 @@ impl UploadTotals {
             wire_bytes: total.wire_bytes,
             retries: stats.retries.load(Ordering::Relaxed),
             retry_causes: stats.retry_causes.lock().unwrap().clone(),
-            limit_decreases: limiter.decreases(),
-            final_limit: limiter.limit(),
+            limit_decreases: concurrency.decreases,
+            final_limit: concurrency.limit,
             peak_files_per_s: sampler.peak_files_per_s,
             peak_wire_mb_per_s: sampler.peak_wire_mb_per_s,
             elapsed: sampler.start.elapsed(),
@@ -164,13 +186,24 @@ fn write_unchanged(f: &mut std::fmt::Formatter<'_>, upload: &UploadTotals) -> st
     Ok(())
 }
 
+impl Summary {
+    /// Empty for one target.
+    fn to_targets(&self) -> String {
+        match self.targets {
+            0 | 1 => String::new(),
+            targets => format!(" to {targets} destinations"),
+        }
+    }
+}
+
 impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let upload = &self.upload;
+        let to_targets = self.to_targets();
         if self.dry_run {
             write!(
                 f,
-                "Would upload {} files (dry run)\n  scan:    {:.1}s collecting files",
+                "Would upload {} files{to_targets} (dry run)\n  scan:    {:.1}s collecting files",
                 upload.files,
                 self.phases.collect.as_secs_f64()
             )?;
@@ -191,7 +224,7 @@ impl std::fmt::Display for Summary {
         };
         writeln!(
             f,
-            "Uploaded {} files{failed} in {:.1}s",
+            "Uploaded {} files{to_targets}{failed} in {:.1}s",
             upload.files,
             upload.elapsed.as_secs_f64()
         )?;
@@ -279,6 +312,7 @@ struct SummaryRecord<'a> {
     files: u64,
     failed: u64,
     unchanged: u64,
+    targets: usize,
     raw_bytes: u64,
     wire_bytes: u64,
     retries: u64,
@@ -316,6 +350,7 @@ impl<'a> From<&'a Summary> for SummaryRecord<'a> {
             files: upload.files,
             failed: upload.failed,
             unchanged: upload.unchanged,
+            targets: summary.targets,
             raw_bytes: upload.raw_bytes,
             wire_bytes: upload.wire_bytes,
             retries: upload.retries,
@@ -404,8 +439,9 @@ impl Sampler {
         now.duration_since(self.previous_at)
     }
 
-    fn sample(&mut self, stats: &Stats, limiter: &Limiter, now: Instant) -> Sample {
+    fn sample(&mut self, stats: &Stats, limiters: &[Arc<Limiter>], now: Instant) -> Sample {
         let current = stats.snapshot();
+        let concurrency = Concurrency::of(limiters);
         let window = self.window(now).as_secs_f64();
         let files_per_s = (current.files - self.previous.files) as f64 / window;
         let wire_mb_per_s = (current.wire_bytes - self.previous.wire_bytes) as f64 / MB / window;
@@ -422,10 +458,10 @@ impl Sampler {
             files_per_s,
             wire_mb_per_s,
             raw_mb_per_s,
-            limit: limiter.limit(),
-            in_flight: limiter.in_flight(),
+            limit: concurrency.limit,
+            in_flight: concurrency.in_flight,
             retries: stats.retries.load(Ordering::Relaxed),
-            decreases: limiter.decreases(),
+            decreases: concurrency.decreases,
             failed: stats.failed.load(Ordering::Relaxed),
         }
     }
@@ -481,7 +517,7 @@ fn write_line(writer: &mut impl Write, line: &Line) -> std::io::Result<()> {
 /// Prints one throughput sample per interval until stopped, and writes the samples to `log`, which it returns to write the summary once the deletion is done.
 pub async fn report(
     stats: Arc<Stats>,
-    limiter: Arc<Limiter>,
+    limiters: Vec<Arc<Limiter>>,
     interval: Duration,
     mut log: StatsLog,
     mut stop: oneshot::Receiver<()>,
@@ -498,7 +534,7 @@ pub async fn report(
         let now = Instant::now();
         // A final partial window is too short to give a meaningful rate.
         if !stopping || sampler.window(now) >= interval / 2 {
-            let sample = sampler.sample(&stats, &limiter, now);
+            let sample = sampler.sample(&stats, &limiters, now);
             println!("{sample}");
             log.write_sample(&sample);
         }
@@ -506,7 +542,7 @@ pub async fn report(
             break;
         }
     }
-    (UploadTotals::new(&stats, &limiter, &sampler), log)
+    (UploadTotals::new(&stats, &limiters, &sampler), log)
 }
 
 #[cfg(test)]
@@ -537,6 +573,7 @@ mod tests {
                 delete: Duration::from_millis(4_300),
             },
             dry_run: false,
+            targets: 1,
         }
     }
 
@@ -565,6 +602,48 @@ mod tests {
         for case in cases {
             let text = summary_with(case.files, case.failed).to_string();
             assert_eq!(text.lines().next(), Some(case.expected), "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn summary_names_the_destinations_only_if_there_are_several() {
+        struct Case {
+            targets: usize,
+            dry_run: bool,
+            expected: &'static str,
+        }
+        let cases = [
+            Case {
+                targets: 1,
+                dry_run: false,
+                expected: "Uploaded 10 files in 2.0s",
+            },
+            Case {
+                targets: 3,
+                dry_run: false,
+                expected: "Uploaded 10 files to 3 destinations in 2.0s",
+            },
+            Case {
+                targets: 1,
+                dry_run: true,
+                expected: "Would upload 10 files (dry run)",
+            },
+            Case {
+                targets: 3,
+                dry_run: true,
+                expected: "Would upload 10 files to 3 destinations (dry run)",
+            },
+        ];
+        for case in cases {
+            let mut summary = summary_with(10, 0);
+            summary.dry_run = case.dry_run;
+            summary.targets = case.targets;
+            let text = summary.to_string();
+            assert!(
+                text.starts_with(case.expected),
+                "{} targets: {text}",
+                case.targets
+            );
         }
     }
 
@@ -769,6 +848,7 @@ mod tests {
                 "files": 18,
                 "failed": 2,
                 "unchanged": 0,
+                "targets": 1,
                 "raw_bytes": 3_000_000,
                 "wire_bytes": 1_234_567,
                 "retries": 5,
