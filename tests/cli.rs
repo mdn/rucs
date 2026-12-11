@@ -1,0 +1,283 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::process::Output;
+use std::sync::{Arc, Mutex};
+
+use axum::http::StatusCode;
+use tokio::process::Command;
+
+mod common;
+use common::{Bucket, serve};
+
+/// Map each object name to the `Authorization` header received for it.
+fn authorizations(bucket: &Bucket) -> BTreeMap<String, Option<String>> {
+    let objects = bucket.objects.lock().unwrap();
+    objects
+        .iter()
+        .map(|(name, object)| (name.clone(), object.authorization.clone()))
+        .collect()
+}
+
+fn rucs() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rucs"));
+    command.env_remove("GCS_ACCESS_TOKEN");
+    command
+}
+
+fn rsync() -> Command {
+    let mut command = rucs();
+    command.args(["rsync", "-r"]);
+    command
+}
+
+fn write_source(root: &Path) {
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("robots.txt"), "User-agent: *").unwrap();
+    std::fs::write(root.join("docs/index.html"), "<p>docs</p>").unwrap();
+}
+
+fn text(output: &Output) -> (Option<i32>, String, String) {
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_with_the_given_token_and_exits_0() {
+    let source = tempfile::tempdir().unwrap();
+    write_source(source.path());
+    let bucket = Arc::new(Bucket::default());
+    let endpoint = serve(Arc::clone(&bucket)).await;
+
+    let output = rsync()
+        .arg(source.path())
+        .args(["gs://bucket/deployments/1/", "--token", "secret"])
+        .args(["--endpoint", &endpoint])
+        .output()
+        .await
+        .unwrap();
+
+    let (code, stdout, stderr) = text(&output);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("Uploaded 2 files"), "{stdout}");
+    let expected = ["deployments/1/docs/index.html", "deployments/1/robots.txt"]
+        .map(|key| (key.to_owned(), Some("Bearer secret".to_owned())));
+    assert_eq!(authorizations(&bucket), BTreeMap::from(expected));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exits_1_when_an_upload_is_rejected() {
+    let source = tempfile::tempdir().unwrap();
+    write_source(source.path());
+    let bucket = Arc::new(Bucket {
+        first_answers: Mutex::new(VecDeque::from([StatusCode::FORBIDDEN])),
+        ..Default::default()
+    });
+    let endpoint = serve(Arc::clone(&bucket)).await;
+
+    let output = rsync()
+        .arg(source.path())
+        .args(["gs://bucket/deployments/1", "--token", "secret"])
+        .args(["--endpoint", &endpoint])
+        .output()
+        .await
+        .unwrap();
+
+    let (code, _, stderr) = text(&output);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("error: "), "{stderr}");
+    assert!(stderr.contains("403 Forbidden"), "{stderr}");
+    assert!(stderr.contains("of 2 uploads failed"), "{stderr}");
+    assert!(bucket.objects.lock().unwrap().len() <= 1, "{stderr}");
+    assert!(!stderr.contains("secret"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exits_1_when_the_source_has_no_files() {
+    let source = tempfile::tempdir().unwrap();
+    std::fs::create_dir(source.path().join("empty")).unwrap();
+    let bucket = Arc::new(Bucket::default());
+    let endpoint = serve(Arc::clone(&bucket)).await;
+
+    let output = rsync()
+        .arg(source.path())
+        .args(["gs://bucket/deployments/1", "--token", "secret"])
+        .args(["--endpoint", &endpoint])
+        .output()
+        .await
+        .unwrap();
+
+    let (code, _, stderr) = text(&output);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("no files found in"), "{stderr}");
+    assert!(bucket.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_invalid_arguments_before_uploading() {
+    struct Case {
+        name: &'static str,
+        args: &'static [&'static str],
+        code: i32,
+        stderr: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "missing subcommand",
+            args: &[],
+            code: 2,
+            stderr: "Usage:",
+        },
+        Case {
+            name: "missing arguments",
+            args: &["rsync", "-r"],
+            code: 2,
+            stderr: "Usage:",
+        },
+        Case {
+            name: "non-recursive upload",
+            args: &["rsync", "dir", "gs://bucket", "--token", "secret"],
+            code: 2,
+            stderr: "--recursive",
+        },
+        Case {
+            name: "unsupported option",
+            args: &["rsync", "-r", "dir", "gs://bucket", "--no-clobber"],
+            code: 2,
+            stderr: "unexpected argument '--no-clobber'",
+        },
+        Case {
+            name: "destination without scheme",
+            args: &["rsync", "-r", "dir", "bucket/prefix", "--token", "secret"],
+            code: 1,
+            stderr: "destination must start with gs://",
+        },
+        Case {
+            name: "destination with leading empty segment",
+            args: &["rsync", "-r", "dir", "gs://bucket//a", "--token", "secret"],
+            code: 1,
+            stderr: "destination prefix must not contain empty",
+        },
+        Case {
+            name: "destination with doubled slash",
+            args: &[
+                "rsync",
+                "-r",
+                "dir",
+                "gs://bucket/a//b",
+                "--token",
+                "secret",
+            ],
+            code: 1,
+            stderr: "destination prefix must not contain empty",
+        },
+        Case {
+            name: "download",
+            args: &[
+                "rsync",
+                "-r",
+                "gs://bucket/prefix",
+                "dir",
+                "--token",
+                "secret",
+            ],
+            code: 1,
+            stderr: "source must be a local directory",
+        },
+        Case {
+            name: "copy between buckets",
+            args: &["rsync", "-r", "gs://a", "gs://b", "--token", "secret"],
+            code: 1,
+            stderr: "source must be a local directory",
+        },
+    ];
+    for case in cases {
+        let output = rucs().args(case.args).output().await.unwrap();
+        let (code, _, stderr) = text(&output);
+        assert_eq!(code, Some(case.code), "{}: {stderr}", case.name);
+        assert!(stderr.contains(case.stderr), "{}: {stderr}", case.name);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn falls_back_to_gcloud_without_a_token() {
+    struct Case {
+        name: &'static str,
+        /// An empty value counts as no token.
+        token: Option<&'static str>,
+        gcloud: (&'static str, &'static str),
+        code: i32,
+        expected: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "no token",
+            token: None,
+            gcloud: ("FAKE_GCLOUD_TOKEN", "from-gcloud"),
+            code: 0,
+            expected: "Bearer from-gcloud",
+        },
+        Case {
+            name: "empty token",
+            token: Some(""),
+            gcloud: ("FAKE_GCLOUD_TOKEN", "from-gcloud"),
+            code: 0,
+            expected: "Bearer from-gcloud",
+        },
+        Case {
+            name: "token from the environment",
+            token: Some("from-env"),
+            gcloud: ("FAKE_GCLOUD_ERROR", "must not be called"),
+            code: 0,
+            expected: "Bearer from-env",
+        },
+        Case {
+            name: "gcloud fails",
+            token: None,
+            gcloud: ("FAKE_GCLOUD_ERROR", "not logged in"),
+            code: 1,
+            expected: "gcloud auth print-access-token failed: not logged in",
+        },
+        Case {
+            name: "gcloud prints nothing",
+            token: None,
+            gcloud: ("FAKE_GCLOUD_TOKEN", ""),
+            code: 1,
+            expected: "printed an empty token",
+        },
+    ];
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin");
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_source(source.path());
+        let bucket = Arc::new(Bucket::default());
+        let endpoint = serve(Arc::clone(&bucket)).await;
+
+        let mut command = rsync();
+        command
+            .arg(source.path())
+            .args(["gs://bucket", "--endpoint", &endpoint])
+            .env("PATH", &fixtures)
+            .env(case.gcloud.0, case.gcloud.1);
+        if let Some(token) = case.token {
+            command.env("GCS_ACCESS_TOKEN", token);
+        }
+        let (code, _, stderr) = text(&command.output().await.unwrap());
+
+        assert_eq!(code, Some(case.code), "{}: {stderr}", case.name);
+        if case.code == 0 {
+            let objects = bucket.objects.lock().unwrap();
+            assert_eq!(
+                objects["robots.txt"].authorization.as_deref(),
+                Some(case.expected),
+                "{}",
+                case.name
+            );
+        } else {
+            assert!(stderr.contains(case.expected), "{}: {stderr}", case.name);
+        }
+    }
+}

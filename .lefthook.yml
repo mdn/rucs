@@ -11,9 +11,13 @@ pre-commit:
       run: cargo clippy --locked --all-features --all-targets -- -Dwarnings
 
 pre-push:
+  parallel: true
   commands:
     test:
       run: cargo test --locked --verbose --all-targets --no-fail-fast
+
+    test-doc:
+      run: cargo test --locked --verbose --doc --no-fail-fast
 
 output:
   - summary

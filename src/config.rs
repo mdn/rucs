@@ -1,0 +1,58 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use reqwest::header::HeaderValue;
+
+pub const DEFAULT_ENDPOINT: &str = "https://storage.googleapis.com";
+
+/// OAuth access token, kept out of `Debug` output.
+#[derive(Clone)]
+pub struct Token(String);
+
+impl<T: Into<String>> From<T> for Token {
+    fn from(token: T) -> Self {
+        Self(token.into())
+    }
+}
+
+impl Token {
+    /// The `Authorization` header value, marked sensitive.
+    pub(crate) fn authorization(&self) -> Result<HeaderValue> {
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", self.0))
+            .context("access token is not a valid HTTP header value")?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(<redacted>)")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub source: PathBuf,
+    pub bucket: String,
+    /// Object name prefix without leading or trailing `/`; empty for the whole bucket.
+    pub prefix: String,
+    pub endpoint: String,
+    pub token: Token,
+    pub cache_control: Option<String>,
+    /// Number of concurrent uploads.
+    pub concurrency: usize,
+    pub timeout: Duration,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_is_redacted_in_debug_output() {
+        let debug = format!("{:?}", Token::from("ya29.secret"));
+        assert_eq!(debug, "Token(<redacted>)");
+    }
+}
