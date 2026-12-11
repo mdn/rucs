@@ -89,6 +89,8 @@ See `rucs cp --help` for all options.
 
 The OAuth access token comes from `GCS_ACCESS_TOKEN`, falling back to `gcloud auth print-access-token`. Prefer the environment variable over `--token`, which is visible in the process list.
 
+The `gcloud` token is only used for the default endpoint. With a custom `--endpoint`, `--token` or `GCS_ACCESS_TOKEN` is required, so that the token of `gcloud` is never sent elsewhere. A custom endpoint must use `https`, except for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`), which may use `http` for local emulators.
+
 The token is not refreshed: access tokens usually expire after one hour, and a run that outlasts its token aborts on the first `401`.
 
 Uploading needs `storage.objects.create`, plus `storage.objects.delete` to overwrite existing objects. `--delete-unmatched-destination-objects` and `--skip-unchanged` also need `storage.objects.list`. The `roles/storage.objectUser` role covers all of them.
