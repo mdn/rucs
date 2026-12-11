@@ -25,19 +25,40 @@ async fn stays_within_max_concurrency() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cuts_concurrency_on_precondition_failed() {
-    let source = tempfile::tempdir().unwrap();
-    write_files(source.path(), 20);
+async fn cuts_concurrency_only_on_backpressure() {
+    struct Case {
+        status: StatusCode,
+        cuts: bool,
+    }
+    let cases = [
+        Case {
+            status: StatusCode::CONFLICT,
+            cuts: false,
+        },
+        Case {
+            status: StatusCode::PRECONDITION_FAILED,
+            cuts: true,
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_files(source.path(), 20);
 
-    let bucket = Arc::new(Bucket {
-        fail_once_with: Some(StatusCode::PRECONDITION_FAILED.into()),
-        ..Default::default()
-    });
-    let summary = run(config(source.path(), serve(Arc::clone(&bucket)).await))
-        .await
-        .unwrap();
+        let bucket = Arc::new(Bucket {
+            fail_once_with: Some(case.status.into()),
+            ..Default::default()
+        });
+        let summary = run(config(source.path(), serve(Arc::clone(&bucket)).await))
+            .await
+            .unwrap();
 
-    assert_eq!(summary.upload.files, 20);
-    assert_eq!(summary.upload.retry_causes.get("412"), Some(&20));
-    assert!(summary.upload.limit_decreases > 0);
+        let cause = case.status.as_u16().to_string();
+        assert_eq!(summary.upload.files, 20, "{cause}");
+        assert_eq!(
+            summary.upload.retry_causes.get(&cause),
+            Some(&20),
+            "{cause}"
+        );
+        assert_eq!(summary.upload.limit_decreases > 0, case.cuts, "{cause}");
+    }
 }
