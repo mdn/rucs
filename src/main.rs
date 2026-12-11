@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
+use rucs::limiter::Bounds;
 use rucs::{Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, run};
 
 /// Rust Uploader for Cloud Storage.
@@ -53,9 +54,17 @@ struct Rsync {
     #[arg(long)]
     no_crc32c: bool,
 
-    /// Number of concurrent uploads.
+    /// Initial number of concurrent requests.
     #[arg(long, default_value_t = 128, value_parser = positive_usize())]
     concurrency: usize,
+
+    /// Lower bound for the adaptive concurrency limit.
+    #[arg(long, default_value_t = 8, value_parser = positive_usize())]
+    min_concurrency: usize,
+
+    /// Upper bound for the adaptive concurrency limit.
+    #[arg(long, default_value_t = 2048, value_parser = positive_usize())]
+    max_concurrency: usize,
 
     /// Attempts per object before giving up.
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
@@ -136,6 +145,8 @@ impl Rsync {
         }
         let compression = compression(&self);
         let (bucket, prefix) = parse_destination(&self.destination)?;
+        let concurrency =
+            Bounds::new(self.concurrency, self.min_concurrency, self.max_concurrency)?;
         let token = match self.token.filter(|token| !token.trim().is_empty()) {
             Some(token) => token,
             None => gcloud_token().await?,
@@ -149,7 +160,7 @@ impl Rsync {
             cache_control: self.cache_control,
             compression,
             crc32c: !self.no_crc32c,
-            concurrency: self.concurrency,
+            concurrency,
             max_attempts: self.max_attempts,
             backoff_base: DEFAULT_BACKOFF_BASE,
             timeout: Duration::from_secs(self.timeout),
@@ -315,7 +326,19 @@ mod tests {
                 valid: true,
             },
             Case {
+                args: &["--min-concurrency", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--min-concurrency", "1"],
+                valid: true,
+            },
+            Case {
                 args: &["--concurrency", "0"],
+                valid: false,
+            },
+            Case {
+                args: &["--max-concurrency", "0"],
                 valid: false,
             },
             Case {
