@@ -176,6 +176,8 @@ pub fn config(source: &Path, endpoint: String) -> Config {
         max_attempts: 10,
         backoff_base: Duration::from_millis(5),
         timeout: Duration::from_secs(10),
+        stats_interval: Duration::from_millis(100),
+        stats_file: None,
     }
 }
 

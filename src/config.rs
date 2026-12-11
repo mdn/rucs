@@ -60,6 +60,8 @@ pub struct Config {
     pub max_attempts: u32,
     pub backoff_base: Duration,
     pub timeout: Duration,
+    pub stats_interval: Duration,
+    pub stats_file: Option<PathBuf>,
 }
 
 #[cfg(test)]

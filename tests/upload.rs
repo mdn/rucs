@@ -9,12 +9,18 @@ async fn uploads_tree_with_metadata() {
     let source = tempfile::tempdir().unwrap();
     write_files(source.path(), 50);
     std::fs::write(source.path().join("logo.png"), PNG_SIGNATURE).unwrap();
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_file = stats_dir.path().join("stats.jsonl");
 
     let bucket = Arc::new(Bucket::default());
-    let config = config(source.path(), serve(Arc::clone(&bucket)).await);
-    let uploaded = run(config).await.unwrap();
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.stats_file = Some(stats_file.clone());
+    let summary = run(config).await.unwrap();
 
-    assert_eq!(uploaded, 51);
+    assert_eq!(summary.upload.files, 51);
+    assert_eq!(summary.upload.failed, 0);
+    assert_eq!(summary.upload.retries, 0);
+    assert!(summary.upload.wire_bytes < summary.upload.raw_bytes);
 
     let objects = bucket.objects.lock().unwrap();
     assert_eq!(objects.len(), 51);
@@ -43,6 +49,18 @@ async fn uploads_tree_with_metadata() {
             "{key}"
         );
     }
+
+    let text = std::fs::read_to_string(&stats_file).unwrap();
+    let mut lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let last = lines.pop().expect("the summary line");
+    assert!(lines.iter().all(|line| line["type"] == "sample"), "{text}");
+    assert_eq!(last["type"], "summary", "{text}");
+    assert_eq!(last["files"], 51, "{text}");
+    assert_eq!(last["failed"], 0, "{text}");
+    assert_eq!(last["wire_bytes"], summary.upload.wire_bytes, "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -116,9 +134,9 @@ async fn skips_symlinks() {
     let bucket = Arc::new(Bucket::default());
     let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
     config.compression = Compression::None;
-    let uploaded = run(config).await.unwrap();
+    let summary = run(config).await.unwrap();
 
-    assert_eq!(uploaded, 1);
+    assert_eq!(summary.upload.files, 1);
     let objects = bucket.objects.lock().unwrap();
     assert_eq!(
         objects.keys().collect::<Vec<_>>(),
@@ -137,9 +155,9 @@ async fn uploads_when_source_is_a_symlink() {
 
     let bucket = Arc::new(Bucket::default());
     let config = config(&source, serve(Arc::clone(&bucket)).await);
-    let uploaded = run(config).await.unwrap();
+    let summary = run(config).await.unwrap();
 
-    assert_eq!(uploaded, 1);
+    assert_eq!(summary.upload.files, 1);
     assert!(
         bucket
             .objects
