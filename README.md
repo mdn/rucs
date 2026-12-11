@@ -1,6 +1,6 @@
 # rucs
 
-Rust Uploader for Cloud Storage: uploads a directory or single files to Google Cloud Storage.
+Rust Uploader for Cloud Storage: uploads a directory or single files to Google Cloud Storage, and deletes prefixes.
 
 - Uploads each file with one `PUT` per attempt.
 - Mixes folders randomly to avoid `429 SlowDown` on sequential keys, and uploads the largest file of each folder first (`--order large-seed`), so that concurrent writes into a new folder rarely fail with `409 FolderAlreadyExists`. `--order seed|spread|random` select other sequences.
@@ -12,6 +12,7 @@ Rust Uploader for Cloud Storage: uploads a directory or single files to Google C
 - With `--skip-unchanged`, skips files that the destination already holds unchanged (see below).
 - Reports files/s and MB/s every few seconds, optionally as JSON Lines via `--stats-file`.
 - Uploads to several destinations at once, reading and compressing each file only once (see below).
+- `rucs rm -r` deletes every object below one or more prefixes concurrently, and then their folders in buckets with hierarchical namespace (see below).
 
 ## Usage
 
@@ -85,6 +86,26 @@ rucs cp <file>... gs://<bucket-1>/<prefix>/ gs://<bucket-2>/<prefix>/
 
 See `rucs cp --help` for all options.
 
+### Deleting objects
+
+```sh
+rucs rm -r gs://<bucket>/<prefix> --dry-run
+rucs rm -r gs://<bucket-1>/<prefix> gs://<bucket-2>/<prefix>
+```
+
+`rucs rm` deletes every object below each `<prefix>/`, like `gcloud storage rm --recursive`, but faster. It takes the request options of `rucs rsync` (`--concurrency`, `--max-attempts`, `--timeout` and so on).
+
+- `-r` and a prefix are required: it never deletes a whole bucket or single objects, and does not expand wildcards. Prefixes must not overlap.
+- The prefix is matched at a path segment boundary: `gs://<bucket>/a` deletes `a/index.html`, but neither `a-old/index.html` nor an object named `a`.
+- Every prefix is listed first, objects and folders alike, in name ranges (`startOffset`/`endOffset`) that are listed concurrently. A range that does not fit one page of 1,000 names is split at the folders one level below (`delimiter=/`), descending while only one folder remains, into ranges that each fit about one page. Large subtrees are split as deep as needed, and small folders are listed together, so that listing needs little more than one request per page. Nothing is deleted anywhere unless every prefix was listed.
+- Each `DELETE` sends the listed generation as `x-goog-if-generation-match`, so an object replaced after listing survives, and is reported with a warning. One that is already gone counts as deleted.
+- In buckets with [hierarchical namespace](https://cloud.google.com/storage/docs/hns-overview), deleting objects leaves their folders behind. Once every object of a prefix is deleted, `rucs rm` deletes its folders too, deepest first, including the prefix folder itself. A folder that is not empty by then (`409`) is left alone and reported with a warning. In other buckets, the folders API answers `400`, and there are no folders to delete.
+- `--dry-run` deletes nothing: it lists every object and folder that would be deleted on standard output, as `gs://<bucket>/<name>`, one per line (folders end with `/`).
+- Progress samples report the deletions per second, and the summary the objects and folders deleted, replaced, left alone and failed, and the listing requests sent. Listing requests are billed as Class A operations, while deleting objects and folders is free.
+- In buckets with hierarchical namespace, [`folders.deleteRecursive`](https://cloud.google.com/storage/docs/json_api/v1/folders/deleteRecursive) deletes a whole folder on the server instead, with one request. It took several times as long as `rucs rm` for the same objects and reports no progress, but nothing has to keep running while it does.
+
+See `rucs rm --help` for all options.
+
 ### Authentication and permissions
 
 The OAuth access token comes from `GCS_ACCESS_TOKEN`, falling back to `gcloud auth print-access-token`. Prefer the environment variable over `--token`, which is visible in the process list.
@@ -95,15 +116,17 @@ The token is not refreshed: access tokens usually expire after one hour, and a r
 
 Uploading needs `storage.objects.create`, plus `storage.objects.delete` to overwrite existing objects. `--delete-unmatched-destination-objects` and `--skip-unchanged` also need `storage.objects.list`. The `roles/storage.objectUser` role covers all of them.
 
+`rucs rm` needs `storage.objects.list` and `storage.objects.delete`, plus `storage.folders.list` and `storage.folders.delete` in buckets with hierarchical namespace. `roles/storage.objectUser` and `roles/storage.objectAdmin` both cover them. It does not read the bucket metadata (`storage.buckets.get`, which neither role grants), but tells the namespace from the answer of the folders API.
+
 ### Output and exit status
 
-Progress samples, the dry-run list of unmatched objects and the final summary go to standard output, errors and the first retry of each kind to standard error.
+Progress samples, the dry-run list of objects to delete and the final summary go to standard output, errors, warnings and the first retry of each kind to standard error.
 
-| Exit status | Meaning                                                                                           |
-| ----------- | ------------------------------------------------------------------------------------------------- |
-| `0`         | Every file was uploaded, and every unmatched object deleted if requested.                         |
-| `1`         | An upload or deletion failed, or the input was invalid. Nothing is deleted after a failed upload. |
-| `2`         | The command line could not be parsed.                                                             |
+| Exit status | Meaning                                                                                                                                                        |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`         | Every file was uploaded, and every unmatched object deleted if requested. With `rucs rm`, every listed object and folder was deleted or left alone as reported. |
+| `1`         | An upload, listing or deletion failed, or the input was invalid. Nothing is deleted after a failed upload, or by `rucs rm` after a failed listing.             |
+| `2`         | The command line could not be parsed.                                                                                                                          |
 
 ## Limitations
 

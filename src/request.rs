@@ -127,23 +127,36 @@ pub(crate) enum Operation {
     Put,
     List,
     Delete,
+    /// Lists the folders of a bucket with hierarchical namespace.
+    ListFolders,
+    DeleteFolder,
 }
 
 impl Operation {
     /// Whether a `status` that is not a success still settles the request.
     fn accepts(self, status: StatusCode) -> bool {
-        // For deletes, accept an already missing object, or one which has been updated since listing
-        self == Operation::Delete
-            && matches!(
+        match self {
+            // A delete wants the object gone, and leaves one alone that was replaced after listing.
+            Operation::Delete => matches!(
                 status,
                 StatusCode::NOT_FOUND | StatusCode::PRECONDITION_FAILED
-            )
+            ),
+            // A bucket without hierarchical namespace has no folders to list.
+            Operation::ListFolders => {
+                matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND)
+            }
+            // A 409 means the folder is not empty, so something was written into it since listing.
+            Operation::DeleteFolder => {
+                matches!(status, StatusCode::NOT_FOUND | StatusCode::CONFLICT)
+            }
+            Operation::Put | Operation::List => false,
+        }
     }
 
     /// Whether a fatal status stops the whole run.
     fn aborts_run(self) -> bool {
         // The listing runs alongside the upload, which must not stop because of it.
-        self != Operation::List
+        !matches!(self, Operation::List | Operation::ListFolders)
     }
 
     /// Whether a retry for `cause` signals overload.
@@ -399,6 +412,8 @@ mod tests {
             put: Verdict,
             list: Verdict,
             delete: Verdict,
+            list_folders: Verdict,
+            delete_folder: Verdict,
         }
         let cases = [
             Case {
@@ -406,62 +421,88 @@ mod tests {
                 put: Verdict::Accept,
                 list: Verdict::Accept,
                 delete: Verdict::Accept,
+                list_folders: Verdict::Accept,
+                delete_folder: Verdict::Accept,
             },
             Case {
                 status: StatusCode::NO_CONTENT,
                 put: Verdict::Accept,
                 list: Verdict::Accept,
                 delete: Verdict::Accept,
+                list_folders: Verdict::Accept,
+                delete_folder: Verdict::Accept,
             },
             Case {
                 status: StatusCode::NOT_FOUND,
                 put: Verdict::Fatal { abort: true },
                 list: Verdict::Fatal { abort: false },
                 delete: Verdict::Accept,
+                list_folders: Verdict::Accept,
+                delete_folder: Verdict::Accept,
             },
             Case {
                 status: StatusCode::PRECONDITION_FAILED,
                 put: Verdict::Retry,
                 list: Verdict::Retry,
                 delete: Verdict::Accept,
+                list_folders: Verdict::Retry,
+                delete_folder: Verdict::Retry,
             },
             Case {
                 status: StatusCode::CONFLICT,
                 put: Verdict::Retry,
                 list: Verdict::Retry,
                 delete: Verdict::Retry,
+                list_folders: Verdict::Retry,
+                delete_folder: Verdict::Accept,
             },
             Case {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 put: Verdict::Retry,
                 list: Verdict::Retry,
                 delete: Verdict::Retry,
+                list_folders: Verdict::Retry,
+                delete_folder: Verdict::Retry,
             },
             Case {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 put: Verdict::Retry,
                 list: Verdict::Retry,
                 delete: Verdict::Retry,
+                list_folders: Verdict::Retry,
+                delete_folder: Verdict::Retry,
             },
             Case {
                 status: StatusCode::FORBIDDEN,
                 put: Verdict::Fatal { abort: true },
                 list: Verdict::Fatal { abort: false },
                 delete: Verdict::Fatal { abort: true },
+                list_folders: Verdict::Fatal { abort: false },
+                delete_folder: Verdict::Fatal { abort: true },
             },
             Case {
                 status: StatusCode::BAD_REQUEST,
                 put: Verdict::Fatal { abort: false },
                 list: Verdict::Fatal { abort: false },
                 delete: Verdict::Fatal { abort: false },
+                list_folders: Verdict::Accept,
+                delete_folder: Verdict::Fatal { abort: false },
             },
         ];
         for case in cases {
-            for operation in [Operation::Put, Operation::List, Operation::Delete] {
+            for operation in [
+                Operation::Put,
+                Operation::List,
+                Operation::Delete,
+                Operation::ListFolders,
+                Operation::DeleteFolder,
+            ] {
                 let expected = match operation {
                     Operation::Put => &case.put,
                     Operation::List => &case.list,
                     Operation::Delete => &case.delete,
+                    Operation::ListFolders => &case.list_folders,
+                    Operation::DeleteFolder => &case.delete_folder,
                 };
                 let actual = verdict(case.status, operation);
                 assert_eq!(&actual, expected, "{} on {:?}", case.status, operation);
