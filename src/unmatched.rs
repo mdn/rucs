@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Method, StatusCode, Url};
@@ -37,8 +38,31 @@ impl std::ops::AddAssign for Deletion {
 struct Listing {
     #[serde(default)]
     items: Vec<Listed>,
+    /// Only listed with a delimiter.
+    #[serde(default)]
+    prefixes: Vec<String>,
     #[serde(rename = "nextPageToken")]
     next_page_token: Option<String>,
+}
+
+/// What `list_objects` lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pages {
+    All,
+    /// The first non-empty page, to split the rest of the range.
+    First,
+    /// Every page with `delimiter=/`: the objects directly below the prefix, and the prefixes one level below.
+    Level,
+}
+
+/// What `list_objects` listed.
+#[derive(Default)]
+pub(crate) struct Page {
+    pub(crate) objects: Vec<Listed>,
+    /// With `Pages::Level`, ending with `/`.
+    pub(crate) prefixes: Vec<String>,
+    /// With `Pages::First`, whether more follow.
+    pub(crate) more: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -57,9 +81,30 @@ pub(crate) struct Listed {
 
 /// An object to delete, with the URL its name was checked against.
 pub(crate) struct Unmatched {
-    name: String,
+    pub(crate) name: String,
     generation: String,
     url: Url,
+}
+
+impl Unmatched {
+    /// `None`, with a warning, if `object_url` would address another object.
+    pub(crate) fn of(shared: &Shared, target: usize, object: &Listed) -> Option<Self> {
+        let bucket = &shared.target(target).bucket;
+        match object_url(&shared.remote.base_url, bucket, "", &object.name) {
+            Ok(url) => Some(Unmatched {
+                name: object.name.clone(),
+                generation: object.generation.clone(),
+                url,
+            }),
+            Err(error) => {
+                eprintln!(
+                    "warning: not deleting {}: {error}",
+                    shared.describe_object(target, &object.name)
+                );
+                None
+            }
+        }
+    }
 }
 
 /// Whether `key` is `keep` itself or lies below it, at a path segment boundary.
@@ -71,10 +116,10 @@ fn is_kept(key: &str, keep: &[Prefix]) -> bool {
 }
 
 /// Object names from `start` (inclusive) to `end` (exclusive), unbounded where `None`.
-#[derive(Debug, PartialEq, Eq)]
-struct Range {
-    start: Option<String>,
-    end: Option<String>,
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Range {
+    pub(crate) start: Option<String>,
+    pub(crate) end: Option<String>,
 }
 
 /// Splits the names under `prefix` at every `size`th expected key, to list the ranges concurrently.
@@ -97,15 +142,17 @@ fn ranges(prefix: &str, expected: &HashSet<String>, size: usize) -> Vec<Range> {
         .collect()
 }
 
-async fn list_objects(
+/// Lists the objects under `prefix` in `range`.
+pub(crate) async fn list_objects(
     shared: &Shared,
     target: usize,
     prefix: &str,
     range: &Range,
-) -> Result<Vec<Listed>> {
+    pages: Pages,
+) -> Result<Page> {
     let config = &shared.config;
     let bucket = &shared.target(target).bucket;
-    let mut objects = Vec::new();
+    let mut listed = Page::default();
     let mut page_token: Option<String> = None;
     loop {
         let mut url = shared.remote.base_url.clone();
@@ -118,7 +165,7 @@ async fn list_objects(
             let fields = if config.skip_unchanged {
                 "items(name,generation,size,crc32c,contentEncoding,contentType,cacheControl),nextPageToken"
             } else {
-                "items(name,generation),nextPageToken"
+                "items(name,generation),prefixes,nextPageToken"
             };
             query
                 .append_pair("prefix", prefix)
@@ -130,19 +177,27 @@ async fn list_objects(
             if let Some(end) = &range.end {
                 query.append_pair("endOffset", end);
             }
+            if pages == Pages::Level {
+                query.append_pair("delimiter", "/");
+            }
             if let Some(token) = &page_token {
                 query.append_pair("pageToken", token);
             }
         }
         let request = || shared.remote.request(Method::GET, url.clone());
-        let listed = send(shared, target, Operation::List, request)
+        shared.stats.listings.fetch_add(1, Ordering::Relaxed);
+        let accepted = send(shared, target, Operation::List, request)
             .await
             .context("cannot list objects")?;
-        let page: Listing = serde_json::from_slice(&listed.body).context("cannot parse listing")?;
-        objects.extend(page.items);
+        let page: Listing =
+            serde_json::from_slice(&accepted.body).context("cannot parse listing")?;
+        listed.objects.extend(page.items);
+        listed.prefixes.extend(page.prefixes);
         page_token = page.next_page_token;
-        if page_token.is_none() {
-            return Ok(objects);
+        // A page may be empty although more follow.
+        if page_token.is_none() || (pages == Pages::First && !listed.objects.is_empty()) {
+            listed.more = page_token.is_some();
+            return Ok(listed);
         }
     }
 }
@@ -195,7 +250,6 @@ impl Destination {
         options: &DeleteUnmatched,
         expected: &HashSet<String>,
     ) -> Vec<Unmatched> {
-        let bucket = &shared.target(target).bucket;
         self.objects
             .iter()
             .filter(|object| {
@@ -205,23 +259,7 @@ impl Destination {
                         !key.is_empty() && !expected.contains(key) && !is_kept(key, &options.keep)
                     })
             })
-            .filter_map(|object| {
-                let url = object_url(&shared.remote.base_url, bucket, "", &object.name);
-                match url {
-                    Ok(url) => Some(Unmatched {
-                        name: object.name.clone(),
-                        generation: object.generation.clone(),
-                        url,
-                    }),
-                    Err(error) => {
-                        eprintln!(
-                            "warning: not deleting {}: {error}",
-                            shared.describe_object(target, &object.name)
-                        );
-                        None
-                    }
-                }
-            })
+            .filter_map(|object| Unmatched::of(shared, target, object))
             .collect()
     }
 }
@@ -245,7 +283,10 @@ pub(crate) async fn list_destination(
         let prefix: Arc<str> = Arc::from(prefix.as_str());
         run_all(shared, Some(target), ranges, move |shared, range| {
             let prefix = Arc::clone(&prefix);
-            async move { list_objects(&shared, target, &prefix, &range).await }
+            async move {
+                let listed = list_objects(&shared, target, &prefix, &range, Pages::All).await?;
+                Ok(listed.objects)
+            }
         })
         .await
         .into_result(|failed| format!("listing failed for {failed} of {total} ranges"))?
@@ -296,10 +337,6 @@ pub(crate) async fn delete_unmatched(
     target: usize,
     unmatched: Vec<Unmatched>,
 ) -> Result<Deletion> {
-    let mut deletion = Deletion {
-        found: unmatched.len() as u64,
-        ..Deletion::default()
-    };
     announce(shared, target, "deleting", &unmatched);
     for object in unmatched.iter().take(MAX_LISTED_UNMATCHED) {
         eprintln!("  {}", shared.describe_object(target, &object.name));
@@ -307,31 +344,43 @@ pub(crate) async fn delete_unmatched(
     if unmatched.len() > MAX_LISTED_UNMATCHED {
         eprintln!("  ... and {} more", unmatched.len() - MAX_LISTED_UNMATCHED);
     }
+    let (deletion, finished) = delete_objects(shared, target, unmatched).await;
+    finished.map(|()| deletion)
+}
 
-    let finished = run_all(
-        shared,
-        Some(target),
-        unmatched,
-        |shared, object| async move {
-            let deleted = delete_object(&shared, target, &object).await;
-            let described = shared.describe_object(target, &object.name);
-            if let Ok(Deleted::Changed) = deleted {
-                // Cloud Storage also answers 412 under load, so name what is left behind.
-                eprintln!("warning: not deleted {described}: replaced since listing");
-            }
-            deleted.with_context(|| described)
-        },
-    )
+/// Deletes `objects` of `target` concurrently, each only in its listed generation.
+///
+/// Counts what was deleted even if some deletions failed.
+pub(crate) async fn delete_objects(
+    shared: &Arc<Shared>,
+    target: usize,
+    objects: Vec<Unmatched>,
+) -> (Deletion, Result<()>) {
+    let found = objects.len() as u64;
+    let finished = run_all(shared, Some(target), objects, |shared, object| async move {
+        let deleted = delete_object(&shared, target, &object).await;
+        shared.stats.deleted(deleted.is_ok());
+        let described = shared.describe_object(target, &object.name);
+        if let Ok(Deleted::Changed) = deleted {
+            // Cloud Storage also answers 412 under load, so name what is left behind.
+            eprintln!("warning: not deleted {described}: replaced since listing");
+        }
+        deleted.with_context(|| described)
+    })
     .await;
 
-    let found = deletion.found;
-    let deleted = finished.into_result(|failed| format!("{failed} of {found} deletions failed"))?;
-    deletion.changed = deleted
+    let (deleted, finished) =
+        finished.partition(|failed| format!("{failed} of {found} deletions failed"));
+    let changed = deleted
         .iter()
         .filter(|deleted| matches!(deleted, Deleted::Changed))
         .count() as u64;
-    deletion.deleted = deleted.len() as u64 - deletion.changed;
-    Ok(deletion)
+    let deletion = Deletion {
+        found,
+        deleted: deleted.len() as u64 - changed,
+        changed,
+    };
+    (deletion, finished)
 }
 
 #[cfg(test)]
