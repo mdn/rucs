@@ -9,6 +9,7 @@ Rust Uploader for Cloud Storage: uploads a directory to Google Cloud Storage.
 - Grows concurrency after an error-free window, cuts it to 3/4 (at most once per 3 s) on 408/412/429/5xx responses, timeouts, and connection resets. `409 FolderAlreadyExists` (a lost race to create the same parent folder) is retried without a cut.
 - Retries each object with jittered exponential backoff, honouring `Retry-After`, and aborts on 401/403/404.
 - With `--delete-unmatched-destination-objects`, deletes the objects at the destination that were not uploaded, but only after every upload succeeded (see below).
+- With `--skip-unchanged`, skips files that the destination already holds unchanged (see below).
 - Reports files/s and MB/s every few seconds, optionally as JSON Lines via `--stats-file`.
 
 ## Usage
@@ -37,13 +38,27 @@ After a fully successful upload, `--delete-unmatched-destination-objects` lists 
 
 See `rucs rsync --help` for all options.
 
+### Skipping unchanged files
+
+```sh
+rucs rsync -r <source-dir> gs://<bucket>/<prefix> --skip-unchanged
+```
+
+`--skip-unchanged` lists the destination before uploading, and skips each file whose object has the same size and CRC32C of the stored body, `Content-Encoding`, `Content-Type` and `Cache-Control`. Any other file is uploaded as usual, including one that is missing from the listing or listed without a CRC32C.
+
+- The size and CRC32C are those of the stored body, so changing `--gzip-level` or `--zstd-level` uploads the compressed files again.
+- It works for a whole bucket too, and with `--no-crc32c`, which only stops sending the CRC32C, not computing it for the comparison.
+- It needs `storage.objects.list`. If listing fails, a warning is printed and every file is uploaded; with `--delete-unmatched-destination-objects`, the run then fails after the upload, as it does when that listing fails without `--skip-unchanged`.
+- Together with `--delete-unmatched-destination-objects`, the one listing is reused to find the unmatched objects.
+- The summary shows the skipped files on an `unchanged:` line, which is not counted as uploaded files or bytes. With `--dry-run`, files are read and compared, but nothing is sent: the summary reports how many files would be uploaded and how many are unchanged.
+
 ### Authentication and permissions
 
 The OAuth access token comes from `GCS_ACCESS_TOKEN`, falling back to `gcloud auth print-access-token`. Prefer the environment variable over `--token`, which is visible in the process list.
 
 The token is not refreshed: access tokens usually expire after one hour, and a run that outlasts its token aborts on the first `401`.
 
-Uploading needs `storage.objects.create`, plus `storage.objects.delete` to overwrite existing objects. `--delete-unmatched-destination-objects` also needs `storage.objects.list`. The `roles/storage.objectUser` role covers all of them.
+Uploading needs `storage.objects.create`, plus `storage.objects.delete` to overwrite existing objects. `--delete-unmatched-destination-objects` and `--skip-unchanged` also need `storage.objects.list`. The `roles/storage.objectUser` role covers all of them.
 
 ### Output and exit status
 
@@ -57,7 +72,8 @@ Progress samples, the dry-run list of unmatched objects and the final summary go
 
 ## Limitations
 
-- Unlike `gcloud storage rsync`, `rucs rsync` does not compare the source with the destination: every run uploads every file. It is meant for deployments that replace a whole prefix.
+- Unlike `gcloud storage rsync`, `rucs rsync` does not compare the source with the destination: every run uploads every file unless `--skip-unchanged` skips those whose object is unchanged. It is meant for deployments that replace a whole prefix.
+- `--skip-unchanged` relies on the 32-bit CRC32C: a changed file whose stored body has the same size and CRC32C as its object, and the same metadata, is skipped. For an arbitrary change the chance is about 1 in 4 billion.
 - Every regular file below the source is uploaded, including dotfiles. Symlinks below the source are skipped, whether they point to files or directories.
 - Each file is read into memory and sent in one request, and up to twice the concurrency limit of prepared files are held at once. This suits many small files, not multi-gigabyte ones.
 - Cloud Storage only decompresses gzip on the fly ([decompressive transcoding](https://cloud.google.com/storage/docs/transcoding)). Objects stored with `Content-Encoding: zstd` (`--zstd-level`) are served as stored, so every client must accept zstd; use `--gzip-level` otherwise.

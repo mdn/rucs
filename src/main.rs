@@ -106,6 +106,10 @@ struct Rsync {
     #[arg(long)]
     dry_run: bool,
 
+    /// List the destination first, and skip files whose object has the same size, CRC32C, Content-Encoding, Content-Type and Cache-Control.
+    #[arg(long)]
+    skip_unchanged: bool,
+
     /// Cloud Storage endpoint (XML and JSON API).
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     endpoint: String,
@@ -212,6 +216,7 @@ impl Rsync {
                 },
             ),
             dry_run: self.dry_run,
+            skip_unchanged: self.skip_unchanged,
         })
     }
 }
@@ -436,6 +441,10 @@ mod tests {
             },
             Case {
                 args: &["--dry-run"],
+                valid: true,
+            },
+            Case {
+                args: &["--skip-unchanged", "--dry-run"],
                 valid: true,
             },
             Case {

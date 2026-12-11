@@ -97,6 +97,8 @@ pub struct Config {
     pub delete_unmatched: Option<DeleteUnmatched>,
     /// Upload and delete nothing; only report what would be.
     pub dry_run: bool,
+    /// List the destination first, and skip files whose object has the same size, CRC32C and metadata.
+    pub skip_unchanged: bool,
 }
 
 #[cfg(test)]

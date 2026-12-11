@@ -298,6 +298,38 @@ async fn warns_about_objects_replaced_since_listing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn warns_and_uploads_everything_when_listing_for_checksums_fails() {
+    let source = tempfile::tempdir().unwrap();
+    write_source(source.path());
+    let bucket = Arc::new(Bucket {
+        reject_lists_with: Some(StatusCode::FORBIDDEN),
+        ..Default::default()
+    });
+    let endpoint = serve(Arc::clone(&bucket)).await;
+
+    let output = rsync()
+        .arg(source.path())
+        .args(["gs://bucket/deployments/1", "--token", "secret"])
+        .args(["--endpoint", &endpoint])
+        .arg("--skip-unchanged")
+        .output()
+        .await
+        .unwrap();
+
+    let (code, stdout, stderr) = text(&output);
+    assert_eq!(code, Some(0), "{stderr}");
+    let warning =
+        "warning: listing failed, uploading every file: listing failed for 1 of 1 ranges:";
+    assert!(stderr.contains(warning), "{stderr}");
+    assert!(
+        stderr.contains("cannot list objects: 403 Forbidden"),
+        "{stderr}"
+    );
+    assert!(stdout.contains("Uploaded 2 files in"), "{stdout}");
+    assert_eq!(bucket.objects.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rejects_invalid_arguments_before_uploading() {
     struct Case {
         name: &'static str,

@@ -24,6 +24,10 @@ pub use rucs::{Compression, Config, DeleteUnmatched, Deletion, Prefix, run};
 
 pub const MAX_THROTTLES_PER_OBJECT: usize = 3;
 
+pub fn crc32c_of(body: &[u8]) -> String {
+    STANDARD.encode(crc32c::crc32c(body).to_be_bytes())
+}
+
 pub struct Object {
     pub generation: u64,
     pub body: Bytes,
@@ -31,6 +35,10 @@ pub struct Object {
     pub content_encoding: Option<String>,
     pub cache_control: Option<String>,
     pub hash: Option<String>,
+    /// Base64 big-endian CRC32C of `body`, as computed by the server.
+    pub crc32c: String,
+    /// Length of `body`, as Cloud Storage lists it.
+    pub size: Option<String>,
     pub content_length: Option<String>,
     pub authorization: Option<String>,
 }
@@ -100,6 +108,7 @@ pub struct Bucket {
     /// After the last listing page, deleted.
     pub remove_after_list: Mutex<Vec<String>>,
     pub lists: AtomicUsize,
+    pub puts: AtomicUsize,
     pub deletes: AtomicUsize,
     /// Lists every object under the prefix for each range, as a server ignoring the offsets would.
     pub ignore_list_offsets: bool,
@@ -119,6 +128,8 @@ impl Bucket {
                     content_encoding: None,
                     cache_control: None,
                     hash: None,
+                    crc32c: crc32c_of(b"old"),
+                    size: Some("3".into()),
                     content_length: None,
                     authorization: None,
                 },
@@ -139,6 +150,7 @@ pub async fn put_object(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    bucket.puts.fetch_add(1, Ordering::SeqCst);
     let attempt = {
         let mut arrivals = bucket.arrivals.lock().unwrap();
         let arrivals = arrivals.entry(key.clone()).or_default();
@@ -184,6 +196,8 @@ pub async fn put_object(
         key,
         Object {
             generation,
+            crc32c: crc32c_of(&body),
+            size: Some(body.len().to_string()),
             body,
             content_type: header("content-type").unwrap_or_default(),
             content_encoding: header("content-encoding"),
@@ -218,7 +232,7 @@ pub async fn list_objects(
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
 
-    let mut listed: Vec<(String, u64)> = bucket
+    let mut listed: Vec<(String, serde_json::Value)> = bucket
         .objects
         .lock()
         .unwrap()
@@ -231,14 +245,34 @@ pub async fn list_objects(
         .filter(|(name, _)| {
             bucket.ignore_list_offsets || query.get("endOffset").is_none_or(|end| *name < end)
         })
-        .map(|(name, object)| (name.clone(), object.generation))
+        .map(|(name, object)| {
+            let mut item = serde_json::json!({
+                "name": name,
+                "generation": object.generation.to_string(),
+                "crc32c": object.crc32c,
+            });
+            if let Some(size) = &object.size {
+                item["size"] = size.as_str().into();
+            }
+            let optional = [
+                ("contentEncoding", object.content_encoding.as_deref()),
+                ("cacheControl", object.cache_control.as_deref()),
+                ("contentType", Some(object.content_type.as_str())),
+            ];
+            for (field, value) in optional {
+                if let Some(value) = value.filter(|value| !value.is_empty()) {
+                    item[field] = value.into();
+                }
+            }
+            (name.clone(), item)
+        })
         .collect();
-    listed.sort();
+    listed.sort_by(|a, b| a.0.cmp(&b.0));
     let items: Vec<_> = listed
         .iter()
         .skip(start)
         .take(size)
-        .map(|(name, generation)| serde_json::json!({"name": name, "generation": generation.to_string()}))
+        .map(|(_, item)| item.clone())
         .collect();
     let next = (start + size < listed.len()).then(|| (start + size).to_string());
     if next.is_none() {
@@ -308,6 +342,7 @@ pub fn config(source: &Path, endpoint: String) -> Config {
         stats_file: None,
         delete_unmatched: None,
         dry_run: false,
+        skip_unchanged: false,
     }
 }
 
