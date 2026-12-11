@@ -1,0 +1,20 @@
+# rucs on npm
+
+This exposes [rucs](https://github.com/mdn/rucs) in the npm world.
+
+## Package layout
+
+`@mdn/rucs` contains only the JavaScript wrapper. The binary ships in one package per platform (e.g. `@mdn/rucs-darwin-arm64`, `@mdn/rucs-linux-x64`), listed as `optionalDependencies` and restricted via `os`/`cpu`, so npm installs only the one matching the current platform. The wrapper resolves the binary from that package at runtime.
+
+Set `RUCS_BINARY_PATH` to use a different binary, e.g. a local debug build.
+
+## Local development
+
+From `rucs-npm/`, after `cargo build --release` at the repo root:
+
+```sh
+npm run prepare-platform-packages  # writes npm/<platform>-<arch>/
+cp ../target/release/rucs npm/darwin-arm64/bin/rucs  # pick your platform
+(cd npm/darwin-arm64 && npm pack)
+npm pack
+```

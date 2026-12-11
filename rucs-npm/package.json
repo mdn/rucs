@@ -1,0 +1,36 @@
+{
+  "name": "@mdn/rucs",
+  "version": "0.0.0",
+  "description": "npm package for rucs, a Google Cloud Storage uploader",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mdn/rucs.git"
+  },
+  "homepage": "https://github.com/mdn/rucs/tree/main/rucs-npm",
+  "scripts": {
+    "test": "node --test",
+    "prepare-platform-packages": "node ./scripts/prepare-platform-packages.mjs"
+  },
+  "bin": {
+    "rucs": "lib/cli.js"
+  },
+  "author": "MDN Engineering Team <mdn-dev@mozilla.com>",
+  "license": "MPL-2.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "lib/"
+  ],
+  "optionalDependencies": {
+    "@mdn/rucs-darwin-arm64": "0.0.0",
+    "@mdn/rucs-darwin-x64": "0.0.0",
+    "@mdn/rucs-linux-arm64": "0.0.0",
+    "@mdn/rucs-linux-x64": "0.0.0",
+    "@mdn/rucs-win32-arm64": "0.0.0",
+    "@mdn/rucs-win32-x64": "0.0.0"
+  }
+}
