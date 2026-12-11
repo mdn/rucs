@@ -56,6 +56,8 @@ pub struct Config {
     pub crc32c: bool,
     /// Number of concurrent uploads.
     pub concurrency: usize,
+    pub max_attempts: u32,
+    pub backoff_base: Duration,
     pub timeout: Duration,
 }
 

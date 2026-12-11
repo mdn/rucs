@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
 use flate2::write::GzEncoder;
 
 use crate::config::Compression;
@@ -15,7 +16,7 @@ const INCOMPRESSIBLE: &[&str] = &[
 ];
 
 pub(crate) struct Payload {
-    pub(crate) body: Vec<u8>,
+    pub(crate) body: Bytes,
     /// `Content-Encoding` of `body`, if compressed.
     pub(crate) encoding: Option<&'static str>,
     /// Base64 big-endian CRC32C of `body`, as expected by `x-goog-hash`.
@@ -67,7 +68,7 @@ impl Prepare {
         };
         Ok(Payload {
             crc32c: crc32c.then(|| checksum(&body)),
-            body,
+            body: body.into(),
             encoding,
         })
     }
