@@ -32,8 +32,19 @@ struct Snapshot {
     wire_bytes: u64,
 }
 
+/// Durations of the phases around the upload, which `UploadTotals::elapsed` excludes.
+#[derive(Clone, Debug, Default)]
+pub struct PhaseTimes {
+    /// Walking the source and preparing the file list.
+    pub collect: Duration,
+    /// Listing the destination for unmatched objects, alongside the upload.
+    pub list: Duration,
+    /// Deleting the unmatched objects.
+    pub delete: Duration,
+}
+
 /// The upload as counted when it ended.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct UploadTotals {
     pub files: u64,
     pub failed: u64,
@@ -51,8 +62,10 @@ pub struct UploadTotals {
 #[derive(Debug)]
 pub struct Summary {
     pub upload: UploadTotals,
-    /// Time spent walking the source, which `UploadTotals::elapsed` excludes.
-    pub collected_in: Duration,
+    pub deletion: Option<crate::Deletion>,
+    pub phases: PhaseTimes,
+    /// Nothing was uploaded or deleted; `upload.files` counts what would be uploaded.
+    pub dry_run: bool,
 }
 
 impl Stats {
@@ -133,6 +146,23 @@ impl UploadTotals {
 impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let upload = &self.upload;
+        if self.dry_run {
+            write!(
+                f,
+                "Would upload {} files (dry run)\n  scan:    {:.1}s collecting files",
+                upload.files,
+                self.phases.collect.as_secs_f64()
+            )?;
+            if let Some(deletion) = &self.deletion {
+                write!(
+                    f,
+                    "\n  unmatched: {} found in {:.1}s of listing, none deleted (dry run)",
+                    deletion.found,
+                    self.phases.list.as_secs_f64()
+                )?;
+            }
+            return Ok(());
+        }
         let failed = match upload.failed {
             0 => String::new(),
             n => format!(" ({n} failed)"),
@@ -158,7 +188,7 @@ impl std::fmt::Display for Summary {
         writeln!(
             f,
             "  scan:    {:.1}s collecting files, not included above",
-            self.collected_in.as_secs_f64()
+            self.phases.collect.as_secs_f64()
         )?;
         writeln!(
             f,
@@ -179,6 +209,17 @@ impl std::fmt::Display for Summary {
                 .collect::<Vec<_>>()
                 .join(", ");
             write!(f, "\n  retry causes: {causes}")?;
+        }
+        if let Some(deletion) = &self.deletion {
+            write!(
+                f,
+                "\n  unmatched: {} found in {:.1}s of listing, {} deleted in {:.1}s, {} replaced since listing",
+                deletion.found,
+                self.phases.list.as_secs_f64(),
+                deletion.deleted,
+                self.phases.delete.as_secs_f64(),
+                deletion.changed
+            )?;
         }
         Ok(())
     }
@@ -225,6 +266,20 @@ struct SummaryRecord<'a> {
     elapsed_s: f64,
     #[serde(serialize_with = "three_decimals")]
     collected_in_s: f64,
+    #[serde(flatten)]
+    deletion: Option<DeletionRecord>,
+}
+
+/// The unmatched-object totals, present only when deleting was requested.
+#[derive(Serialize)]
+struct DeletionRecord {
+    unmatched_found: u64,
+    unmatched_deleted: u64,
+    unmatched_replaced: u64,
+    #[serde(serialize_with = "three_decimals")]
+    list_s: f64,
+    #[serde(serialize_with = "three_decimals")]
+    delete_s: f64,
 }
 
 impl<'a> From<&'a Summary> for SummaryRecord<'a> {
@@ -242,7 +297,14 @@ impl<'a> From<&'a Summary> for SummaryRecord<'a> {
             peak_files_per_s: upload.peak_files_per_s,
             peak_wire_mb_per_s: upload.peak_wire_mb_per_s,
             elapsed_s: upload.elapsed.as_secs_f64(),
-            collected_in_s: summary.collected_in.as_secs_f64(),
+            collected_in_s: summary.phases.collect.as_secs_f64(),
+            deletion: summary.deletion.as_ref().map(|deletion| DeletionRecord {
+                unmatched_found: deletion.found,
+                unmatched_deleted: deletion.deleted,
+                unmatched_replaced: deletion.changed,
+                list_s: summary.phases.list.as_secs_f64(),
+                delete_s: summary.phases.delete.as_secs_f64(),
+            }),
         }
     }
 }
@@ -360,7 +422,7 @@ impl StatsLog {
         self.write(&Line::Sample(sample));
     }
 
-    fn write_summary(&mut self, summary: &Summary) {
+    pub(crate) fn write_summary(&mut self, summary: &Summary) {
         self.write(&Line::Summary(summary.into()));
     }
 
@@ -373,7 +435,7 @@ impl StatsLog {
         }
     }
 
-    fn finish(self) {
+    pub(crate) fn finish(self) {
         if let Some(mut writer) = self.0
             && let Err(error) = writer.flush()
         {
@@ -387,15 +449,14 @@ fn write_line(writer: &mut impl Write, line: &Line) -> std::io::Result<()> {
     writer.write_all(b"\n")
 }
 
-/// Prints one throughput sample per interval until stopped, and writes the samples and a final summary to `log`.
+/// Prints one throughput sample per interval until stopped, and writes the samples to `log`, which it returns to write the summary once the deletion is done.
 pub async fn report(
     stats: Arc<Stats>,
     limiter: Arc<Limiter>,
     interval: Duration,
     mut log: StatsLog,
-    collected_in: Duration,
     mut stop: oneshot::Receiver<()>,
-) -> Summary {
+) -> (UploadTotals, StatsLog) {
     let mut sampler = Sampler::new(Instant::now());
     let mut ticker = tokio::time::interval(interval);
     ticker.tick().await;
@@ -416,18 +477,13 @@ pub async fn report(
             break;
         }
     }
-    let summary = Summary {
-        upload: UploadTotals::new(&stats, &limiter, &sampler),
-        collected_in,
-    };
-    log.write_summary(&summary);
-    log.finish();
-    summary
+    (UploadTotals::new(&stats, &limiter, &sampler), log)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Deletion;
 
     fn summary_with(files: u64, failed: u64) -> Summary {
         Summary {
@@ -444,7 +500,13 @@ mod tests {
                 peak_wire_mb_per_s: 0.0,
                 elapsed: Duration::from_secs(2),
             },
-            collected_in: Duration::from_millis(2500),
+            deletion: None,
+            phases: PhaseTimes {
+                collect: Duration::from_millis(2500),
+                list: Duration::from_millis(61_200),
+                delete: Duration::from_millis(4_300),
+            },
+            dry_run: false,
         }
     }
 
@@ -477,9 +539,87 @@ mod tests {
     }
 
     #[test]
-    fn summary_reports_scan_duration() {
-        let text = summary_with(10, 0).to_string();
-        assert!(text.contains("scan:    2.5s collecting files"), "{text}");
+    fn summary_reports_phase_durations() {
+        struct Case {
+            name: &'static str,
+            deletion: Option<Deletion>,
+            dry_run: bool,
+            expected: &'static [&'static str],
+            absent: &'static [&'static str],
+        }
+        let found = Deletion {
+            found: 7,
+            deleted: 6,
+            changed: 1,
+        };
+        let cases = [
+            Case {
+                name: "upload only",
+                deletion: None,
+                dry_run: false,
+                expected: &["Uploaded 10 files", "scan:    2.5s collecting files"],
+                absent: &["unmatched", "dry run"],
+            },
+            Case {
+                name: "deleted",
+                deletion: Some(found.clone()),
+                dry_run: false,
+                expected: &[
+                    "scan:    2.5s collecting files",
+                    "unmatched: 7 found in 61.2s of listing, 6 deleted in 4.3s, 1 replaced since listing",
+                ],
+                absent: &["dry run"],
+            },
+            Case {
+                name: "dry run",
+                deletion: None,
+                dry_run: true,
+                expected: &[
+                    "Would upload 10 files (dry run)",
+                    "scan:    2.5s collecting files",
+                ],
+                absent: &["Uploaded", "unmatched"],
+            },
+            Case {
+                name: "dry run with deletion",
+                deletion: Some(found),
+                dry_run: true,
+                expected: &[
+                    "Would upload 10 files (dry run)",
+                    "unmatched: 7 found in 61.2s of listing, none deleted (dry run)",
+                ],
+                absent: &["Uploaded", "deleted in"],
+            },
+        ];
+        for case in cases {
+            let mut summary = summary_with(10, 0);
+            summary.deletion = case.deletion;
+            summary.dry_run = case.dry_run;
+            let text = summary.to_string();
+            for expected in case.expected {
+                assert!(text.contains(expected), "{}: {text}", case.name);
+            }
+            for absent in case.absent {
+                assert!(!text.contains(absent), "{}: {text}", case.name);
+            }
+        }
+    }
+
+    #[test]
+    fn summary_line_carries_the_unmatched_totals() {
+        let mut summary = summary_with(1, 0);
+        summary.deletion = Some(Deletion {
+            found: 7,
+            deleted: 6,
+            changed: 1,
+        });
+
+        let value = serde_json::to_value(Line::Summary((&summary).into())).unwrap();
+        assert_eq!(value["unmatched_found"], 7);
+        assert_eq!(value["unmatched_deleted"], 6);
+        assert_eq!(value["unmatched_replaced"], 1);
+        assert_eq!(value["list_s"], 61.2);
+        assert_eq!(value["delete_s"], 4.3);
     }
 
     fn sample() -> Sample {

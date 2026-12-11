@@ -16,8 +16,10 @@ mod request;
 #[doc(hidden)]
 pub mod stats;
 mod tasks;
+mod unmatched;
 mod upload;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -28,13 +30,16 @@ use tokio::sync::Semaphore;
 
 #[doc(hidden)]
 pub use backoff::DEFAULT_BACKOFF_BASE;
-pub use config::{Compression, Config, DEFAULT_ENDPOINT, Prefix, Token};
+pub use config::{Compression, Config, DEFAULT_ENDPOINT, DeleteUnmatched, Prefix, Token};
+#[doc(hidden)]
+pub use unmatched::Deletion;
 
 use files::{Found, collect_files};
 use limiter::Limiter;
 use order::Order;
 use request::{Remote, Shared, object_url};
-use stats::{Stats, StatsLog, Summary};
+use stats::{PhaseTimes, Stats, StatsLog, Summary, UploadTotals};
+use unmatched::{delete_unmatched, list_unmatched, report_unmatched};
 use upload::upload_all;
 
 const CUT_INTERVAL: Duration = Duration::from_secs(3);
@@ -46,14 +51,17 @@ pub async fn run(config: Config) -> Result<Summary> {
     let collecting = Instant::now();
     let (source, order) = (config.source.clone(), config.order);
     let files = tokio::task::spawn_blocking(move || arranged_files(&source, order)).await??;
-    let collected_in = collecting.elapsed();
+    let phases = PhaseTimes {
+        collect: collecting.elapsed(),
+        ..PhaseTimes::default()
+    };
 
     for file in &files {
         object_url(&remote.base_url, &config.bucket, &config.prefix, &file.key)
             .with_context(|| format!("cannot upload {}", file.path.display()))?;
     }
 
-    let stats_log = StatsLog::create(config.stats_file.as_deref())?;
+    let stats_log = StatsLog::create(config.stats_file.as_deref().filter(|_| !config.dry_run))?;
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let shared = Arc::new(Shared {
         limiter: Limiter::new(config.concurrency, CUT_INTERVAL),
@@ -64,11 +72,69 @@ pub async fn run(config: Config) -> Result<Summary> {
         abort: AtomicBool::new(false),
     });
 
-    let (summary, finished) = upload_all(&shared, files, stats_log, collected_in).await?;
-    match finished {
-        Ok(()) => Ok(summary),
-        Err(error) => Err(anyhow!("{error}\n\n{summary}")),
+    let unmatched = shared.config.delete_unmatched.as_ref().map(|options| {
+        let expected: HashSet<String> = files.iter().map(|file| file.key.clone()).collect();
+        (options, expected)
+    });
+    // Uploaded keys are expected, so it's safe to list while we upload
+    let listing = async {
+        let (options, expected) = unmatched.as_ref()?;
+        let list_started_at = Instant::now();
+        let listed = list_unmatched(&shared, options, expected).await;
+        Some((listed, list_started_at.elapsed()))
+    };
+    let dry_run = shared.config.dry_run;
+    let (upload, mut stats_log, listed) = if dry_run {
+        let upload = UploadTotals {
+            files: files.len() as u64,
+            ..UploadTotals::default()
+        };
+        (upload, stats_log, listing.await)
+    } else {
+        let (uploaded, listed) = tokio::join!(upload_all(&shared, files, stats_log), listing);
+        let (upload, mut stats_log, finished) = uploaded?;
+        if let Err(error) = finished {
+            let summary = Summary {
+                upload,
+                deletion: None,
+                phases,
+                dry_run,
+            };
+            stats_log.write_summary(&summary);
+            stats_log.finish();
+            return Err(anyhow!("{error}\n\n{summary}"));
+        }
+        (upload, stats_log, listed)
+    };
+    let mut summary = Summary {
+        upload,
+        deletion: None,
+        phases,
+        dry_run,
+    };
+    if let Some((listed, list_time)) = listed {
+        summary.phases.list = list_time;
+        let prefix = &shared.config.prefix;
+        let delete_started_at = Instant::now();
+        let deletion = match listed {
+            Ok(unmatched) if dry_run => Ok(report_unmatched(prefix, &unmatched)),
+            Ok(unmatched) => delete_unmatched(&shared, prefix, unmatched).await,
+            Err(error) => Err(error),
+        };
+        summary.phases.delete = delete_started_at.elapsed();
+        match deletion {
+            Ok(deletion) => summary.deletion = Some(deletion),
+            Err(error) => {
+                // The upload succeeded, so its totals are still worth reporting.
+                stats_log.write_summary(&summary);
+                stats_log.finish();
+                return Err(anyhow!("{error:#}\n\n{summary}"));
+            }
+        }
     }
+    stats_log.write_summary(&summary);
+    stats_log.finish();
+    Ok(summary)
 }
 
 /// This walks `source` synchronously, so call it off the async runtime.

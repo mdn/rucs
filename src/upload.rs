@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use reqwest::Method;
@@ -9,8 +8,8 @@ use tokio::sync::oneshot;
 
 use crate::files::Found;
 use crate::payload::Prepare;
-use crate::request::{Shared, object_url, send};
-use crate::stats::{self, StatsLog, Summary};
+use crate::request::{Operation, Shared, object_url, send};
+use crate::stats::{self, StatsLog, UploadTotals};
 use crate::tasks::run_all;
 
 /// Uploads `files` while reporting throughput; the inner result fails if any upload failed.
@@ -18,15 +17,13 @@ pub(crate) async fn upload_all(
     shared: &Arc<Shared>,
     files: Vec<Found>,
     stats_log: StatsLog,
-    collected_in: Duration,
-) -> Result<(Summary, Result<()>)> {
+) -> Result<(UploadTotals, StatsLog, Result<()>)> {
     let (stop, stopped) = oneshot::channel();
     let reporter = tokio::spawn(stats::report(
         Arc::clone(&shared.stats),
         Arc::clone(&shared.limiter),
         shared.config.stats_interval,
         stats_log,
-        collected_in,
         stopped,
     ));
 
@@ -40,12 +37,12 @@ pub(crate) async fn upload_all(
     .await;
 
     let _ = stop.send(());
-    let summary = reporter.await?;
+    let (upload, stats_log) = reporter.await?;
     let total = shared.stats.total_files;
     let finished = finished
         .into_result(|failed| format!("{failed} of {total} uploads failed"))
         .map(drop);
-    Ok((summary, finished))
+    Ok((upload, stats_log, finished))
 }
 
 async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
@@ -62,7 +59,7 @@ async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
     let url = object_url(&shared.remote.base_url, &config.bucket, &config.prefix, key)?;
     let content_type = mime_guess::from_path(path).first_or_octet_stream();
 
-    send(shared, || {
+    send(shared, Operation::Put, || {
         let mut request = shared
             .remote
             .request(Method::PUT, url.clone())
