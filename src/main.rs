@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -8,7 +9,8 @@ use clap::{Args, Parser, Subcommand};
 use rucs::limiter::Bounds;
 use rucs::order::Order;
 use rucs::{
-    Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, DeleteUnmatched, Prefix, run,
+    Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, DeleteUnmatched, Prefix, Source,
+    run,
 };
 
 /// Rust Uploader for Cloud Storage.
@@ -23,6 +25,8 @@ struct Cli {
 enum Command {
     /// Upload a directory to Cloud Storage, like `gcloud storage rsync`.
     Rsync(Rsync),
+    /// Upload files to Cloud Storage, like `gcloud storage cp`.
+    Cp(Cp),
 }
 
 #[derive(Args)]
@@ -37,6 +41,51 @@ struct Rsync {
     /// Destination, as `gs://<bucket>[/<prefix>]`.
     destination: String,
 
+    /// After a fully successful upload, delete the objects at the destination that were not uploaded.
+    #[arg(long)]
+    delete_unmatched_destination_objects: bool,
+
+    /// With --delete-unmatched-destination-objects: never delete objects under this prefix, relative to the destination (repeatable).
+    #[arg(
+        long,
+        value_name = "PREFIX",
+        requires = "delete_unmatched_destination_objects",
+        value_parser = keep_prefix
+    )]
+    keep_unmatched: Vec<Prefix>,
+
+    /// Upload and delete nothing; report what would be uploaded and deleted.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// List the destination first, and skip files whose object has the same size, CRC32C, Content-Encoding, Content-Type and Cache-Control.
+    #[arg(long)]
+    skip_unchanged: bool,
+
+    #[command(flatten)]
+    options: Options,
+}
+
+#[derive(Args)]
+struct Cp {
+    /// Not supported: `rucs rsync -r` uploads directories.
+    #[arg(short, long, hide = true)]
+    recursive: bool,
+
+    /// Files to upload.
+    #[arg(required = true)]
+    sources: Vec<PathBuf>,
+
+    /// Destination, as `gs://<bucket>/<object>` for one file, or `gs://<bucket>[/<prefix>/]` to keep the file names.
+    destination: String,
+
+    #[command(flatten)]
+    options: Options,
+}
+
+/// Options of every upload.
+#[derive(Args)]
+struct Options {
     /// OAuth access token; falls back to `gcloud auth print-access-token`.
     #[arg(long, env = "GCS_ACCESS_TOKEN", hide_env_values = true)]
     token: Option<String>,
@@ -89,27 +138,6 @@ struct Rsync {
     #[arg(long)]
     stats_file: Option<PathBuf>,
 
-    /// After a fully successful upload, delete the objects at the destination that were not uploaded.
-    #[arg(long)]
-    delete_unmatched_destination_objects: bool,
-
-    /// With --delete-unmatched-destination-objects: never delete objects under this prefix, relative to the destination (repeatable).
-    #[arg(
-        long,
-        value_name = "PREFIX",
-        requires = "delete_unmatched_destination_objects",
-        value_parser = keep_prefix
-    )]
-    keep_unmatched: Vec<Prefix>,
-
-    /// Upload and delete nothing; report what would be uploaded and deleted.
-    #[arg(long)]
-    dry_run: bool,
-
-    /// List the destination first, and skip files whose object has the same size, CRC32C, Content-Encoding, Content-Type and Cache-Control.
-    #[arg(long)]
-    skip_unchanged: bool,
-
     /// Cloud Storage endpoint (XML and JSON API).
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     endpoint: String,
@@ -142,13 +170,47 @@ fn parse_destination(destination: &str) -> Result<(String, Option<Prefix>)> {
     Ok((bucket.to_owned(), prefix))
 }
 
-/// Files are stored as they are unless a level is given, like `gcloud storage rsync`.
-fn compression(rsync: &Rsync) -> Compression {
-    match (rsync.zstd_level, rsync.gzip_level) {
-        (Some(level), _) => Compression::Zstd(level),
-        (None, Some(level)) => Compression::Gzip(level),
-        (None, None) => Compression::None,
+fn is_remote(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| path.starts_with("gs://"))
+}
+
+/// Names the object of each source: the destination itself, or the file name
+/// below it if it ends with `/` or is a whole bucket.
+fn copy_targets(sources: Vec<PathBuf>, destination: &str) -> Result<(String, String, Source)> {
+    if sources.iter().any(|source| is_remote(source)) {
+        bail!("sources must be local files");
     }
+    let (bucket, prefix) = parse_destination(destination)?;
+    let (prefix, name) = match prefix {
+        Some(object) if !destination.ends_with('/') => {
+            if sources.len() > 1 {
+                bail!("destination must end with / to copy several files");
+            }
+            match object.as_str().rsplit_once('/') {
+                Some((prefix, name)) => (Some(Prefix::new(prefix)?), Some(name.to_owned())),
+                None => (None, Some(object.as_str().to_owned())),
+            }
+        }
+        prefix => (prefix, None),
+    };
+    let mut files = Vec::with_capacity(sources.len());
+    let mut names = HashSet::new();
+    for source in sources {
+        let name = match &name {
+            Some(name) => name.clone(),
+            None => source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .with_context(|| format!("{} has no UTF-8 file name", source.display()))?
+                .to_owned(),
+        };
+        if !names.insert(name.clone()) {
+            bail!("several sources would be uploaded as {name}");
+        }
+        files.push((source, name));
+    }
+    let prefix = prefix.map_or_else(String::new, |prefix| prefix.as_str().to_owned());
+    Ok((bucket, prefix, Source::Files(files)))
 }
 
 async fn gcloud_token() -> Result<String> {
@@ -177,17 +239,56 @@ async fn gcloud_token() -> Result<String> {
 }
 
 impl Rsync {
-    /// Validates the arguments before falling back to `gcloud` for the token.
     async fn into_config(self) -> Result<Config> {
-        if self
-            .source
-            .to_str()
-            .is_some_and(|source| source.starts_with("gs://"))
-        {
+        if is_remote(&self.source) {
             bail!("source must be a local directory");
         }
-        let compression = compression(&self);
         let (bucket, prefix) = parse_destination(&self.destination)?;
+        let target = (
+            bucket,
+            prefix.as_ref().map_or("", Prefix::as_str).to_owned(),
+            Source::Directory(self.source),
+        );
+        let delete_unmatched =
+            self.delete_unmatched_destination_objects
+                .then_some(DeleteUnmatched {
+                    keep: self.keep_unmatched,
+                });
+        self.options
+            .into_config(target, delete_unmatched, self.dry_run, self.skip_unchanged)
+            .await
+    }
+}
+
+impl Cp {
+    async fn into_config(self) -> Result<Config> {
+        if self.recursive {
+            bail!("cp does not upload directories; use `rucs rsync -r`");
+        }
+        let target = copy_targets(self.sources, &self.destination)?;
+        self.options.into_config(target, None, false, false).await
+    }
+}
+
+impl Options {
+    /// Files are stored as they are unless a level is given, like `gcloud storage` does.
+    fn compression(&self) -> Compression {
+        match (self.zstd_level, self.gzip_level) {
+            (Some(level), _) => Compression::Zstd(level),
+            (None, Some(level)) => Compression::Gzip(level),
+            (None, None) => Compression::None,
+        }
+    }
+
+    /// Validates the arguments before falling back to `gcloud` for the token.
+    async fn into_config(
+        self,
+        (bucket, prefix, source): (String, String, Source),
+        delete_unmatched: Option<DeleteUnmatched>,
+        dry_run: bool,
+        skip_unchanged: bool,
+    ) -> Result<Config> {
+        let compression = self.compression();
         let concurrency =
             Bounds::new(self.concurrency, self.min_concurrency, self.max_concurrency)?;
         let token = match self.token.filter(|token| !token.trim().is_empty()) {
@@ -195,9 +296,9 @@ impl Rsync {
             None => gcloud_token().await?,
         };
         Ok(Config {
-            source: self.source,
+            source,
             bucket,
-            prefix: prefix.as_ref().map_or("", Prefix::as_str).to_owned(),
+            prefix,
             endpoint: self.endpoint,
             token: token.into(),
             cache_control: self.cache_control,
@@ -210,20 +311,18 @@ impl Rsync {
             timeout: Duration::from_secs(self.timeout),
             stats_interval: Duration::from_secs(self.stats_interval),
             stats_file: self.stats_file,
-            delete_unmatched: self.delete_unmatched_destination_objects.then_some(
-                DeleteUnmatched {
-                    keep: self.keep_unmatched,
-                },
-            ),
-            dry_run: self.dry_run,
-            skip_unchanged: self.skip_unchanged,
+            delete_unmatched,
+            dry_run,
+            skip_unchanged,
         })
     }
 }
 
 async fn main_inner() -> Result<()> {
-    let Command::Rsync(rsync) = Cli::parse().command;
-    let config = rsync.into_config().await?;
+    let config = match Cli::parse().command {
+        Command::Rsync(rsync) => rsync.into_config().await?,
+        Command::Cp(cp) => cp.into_config().await?,
+    };
     let summary = run(config).await?;
     println!("{summary}");
     Ok(())
@@ -248,8 +347,86 @@ mod tests {
 
     fn parse(args: &[&str]) -> Option<Rsync> {
         let cli = Cli::try_parse_from(ARGV.into_iter().chain(args.iter().copied())).ok()?;
-        let Command::Rsync(rsync) = cli.command;
-        Some(rsync)
+        match cli.command {
+            Command::Rsync(rsync) => Some(rsync),
+            Command::Cp(_) => None,
+        }
+    }
+
+    #[test]
+    fn copies_are_named_after_the_destination_or_the_files() {
+        struct Case {
+            sources: &'static [&'static str],
+            destination: &'static str,
+            /// Prefix and object names, or `None` if rejected.
+            expected: Option<(&'static str, &'static [&'static str])>,
+        }
+        let cases = [
+            Case {
+                sources: &["out/build.html"],
+                destination: "gs://bucket/site/index.html",
+                expected: Some(("site", &["index.html"])),
+            },
+            Case {
+                sources: &["out/build.html"],
+                destination: "gs://bucket/index.html",
+                expected: Some(("", &["index.html"])),
+            },
+            Case {
+                sources: &["out/a.html", "b.css"],
+                destination: "gs://bucket/site/",
+                expected: Some(("site", &["a.html", "b.css"])),
+            },
+            Case {
+                sources: &["out/a.html"],
+                destination: "gs://bucket",
+                expected: Some(("", &["a.html"])),
+            },
+            Case {
+                sources: &["out/a.html", "b.css"],
+                destination: "gs://bucket/site",
+                expected: None,
+            },
+            Case {
+                sources: &["a/x.html", "b/x.html"],
+                destination: "gs://bucket/site/",
+                expected: None,
+            },
+            Case {
+                sources: &["gs://other/a.html"],
+                destination: "gs://bucket/site/",
+                expected: None,
+            },
+            Case {
+                sources: &["a.html"],
+                destination: "gs://bucket/site/../index.html",
+                expected: None,
+            },
+            Case {
+                sources: &[".."],
+                destination: "gs://bucket/site/",
+                expected: None,
+            },
+        ];
+        for case in cases {
+            let sources = case.sources.iter().map(PathBuf::from).collect();
+            let actual = copy_targets(sources, case.destination).ok();
+            let actual = actual.as_ref().map(|(_, prefix, source)| {
+                let Source::Files(files) = source else {
+                    panic!("not files");
+                };
+                let names: Vec<_> = files.iter().map(|(_, name)| name.as_str()).collect();
+                (prefix.as_str(), names)
+            });
+            let expected = case
+                .expected
+                .map(|(prefix, names)| (prefix, names.to_vec()));
+            assert_eq!(
+                actual, expected,
+                "{:?} to {}",
+                case.sources, case.destination
+            );
+        }
     }
 
     #[test]
@@ -358,7 +535,7 @@ mod tests {
             },
         ];
         for case in cases {
-            let actual = parse(case.args).map(|rsync| compression(&rsync));
+            let actual = parse(case.args).map(|rsync| rsync.options.compression());
             assert_eq!(actual, case.expected, "{:?}", case.args);
         }
     }
@@ -396,7 +573,7 @@ mod tests {
             },
         ];
         for case in cases {
-            let actual = parse(case.args).map(|cli| cli.order);
+            let actual = parse(case.args).map(|rsync| rsync.options.order);
             assert_eq!(actual, case.expected, "{:?}", case.args);
         }
     }

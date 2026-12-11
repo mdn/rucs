@@ -20,7 +20,6 @@ mod unmatched;
 mod upload;
 
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -30,11 +29,11 @@ use tokio::sync::Semaphore;
 
 #[doc(hidden)]
 pub use backoff::DEFAULT_BACKOFF_BASE;
-pub use config::{Compression, Config, DEFAULT_ENDPOINT, DeleteUnmatched, Prefix, Token};
+pub use config::{Compression, Config, DEFAULT_ENDPOINT, DeleteUnmatched, Prefix, Source, Token};
 #[doc(hidden)]
 pub use unmatched::Deletion;
 
-use files::{Found, collect_files};
+use files::{Found, collect_files, named_files};
 use limiter::Limiter;
 use order::Order;
 use request::{Remote, Shared, object_url};
@@ -167,12 +166,18 @@ pub async fn run(config: Config) -> Result<Summary> {
     Ok(summary)
 }
 
-/// This walks `source` synchronously, so call it off the async runtime.
-fn arranged_files(source: &Path, order: Order) -> Result<Vec<Found>> {
-    let files = collect_files(source, order.needs_sizes())?;
-    if files.is_empty() {
-        bail!("no files found in {}", source.display());
-    }
+/// This reads `source` synchronously, so call it off the async runtime.
+fn arranged_files(source: &Source, order: Order) -> Result<Vec<Found>> {
+    let files = match source {
+        Source::Directory(directory) => {
+            let files = collect_files(directory, order.needs_sizes())?;
+            if files.is_empty() {
+                bail!("no files found in {}", directory.display());
+            }
+            files
+        }
+        Source::Files(files) => named_files(files)?,
+    };
     // Writes clustered in a narrow key range hit the bucket's rate limit.
     Ok(order::arrange(
         files,

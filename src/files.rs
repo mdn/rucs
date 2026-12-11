@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use walkdir::WalkDir;
 
 pub(crate) struct Found {
@@ -13,6 +13,27 @@ pub(crate) struct Found {
 /// The part of `key` before its last `/`, empty at the root.
 pub(crate) fn folder(key: &str) -> &str {
     key.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+pub(crate) fn named_files(files: &[(PathBuf, String)]) -> Result<Vec<Found>> {
+    files
+        .iter()
+        .map(|(path, key)| {
+            let metadata = std::fs::metadata(path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            if metadata.is_dir() {
+                bail!(
+                    "{} is a directory; use `rucs rsync -r` to upload directories",
+                    path.display()
+                );
+            }
+            Ok(Found {
+                path: path.clone(),
+                key: key.clone(),
+                size: metadata.len(),
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn collect_files(source: &Path, sizes: bool) -> Result<Vec<Found>> {

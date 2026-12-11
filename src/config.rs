@@ -74,9 +74,18 @@ impl std::fmt::Debug for Token {
     }
 }
 
+/// What to upload.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// Every file below a directory, named by its relative path.
+    Directory(PathBuf),
+    /// Files with their object names, relative to the destination.
+    Files(Vec<(PathBuf, String)>),
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub source: PathBuf,
+    pub source: Source,
     pub bucket: String,
     /// Object name prefix without leading or trailing `/`; empty for the whole bucket.
     pub prefix: String,

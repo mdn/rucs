@@ -168,6 +168,42 @@ async fn uploads_when_source_is_a_symlink() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn uploads_named_files_with_the_type_of_the_object_name() {
+    let source = tempfile::tempdir().unwrap();
+    let file = source.path().join("build.out");
+    std::fs::write(&file, "<p>home</p>").unwrap();
+
+    let bucket = Arc::new(Bucket::default());
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.source = Source::Files(vec![(file, "index.html".into())]);
+    config.compression = Compression::None;
+    let summary = run(config).await.unwrap();
+
+    assert_eq!(summary.upload.files, 1);
+    let objects = bucket.objects.lock().unwrap();
+    let object = &objects["deployments/1/index.html"];
+    assert_eq!(object.content_type, "text/html");
+    assert_eq!(&object.body[..], b"<p>home</p>");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_nothing_when_a_named_file_is_not_addressable() {
+    let source = tempfile::tempdir().unwrap();
+    let fine = source.path().join("fine.txt");
+    let bad = source.path().join("build.out");
+    std::fs::write(&fine, "fine").unwrap();
+    std::fs::write(&bad, "bad").unwrap();
+
+    let bucket = Arc::new(Bucket::default());
+    let mut config = config(source.path(), serve(Arc::clone(&bucket)).await);
+    config.source = Source::Files(vec![(fine, "fine.txt".into()), (bad, "a\tb.txt".into())]);
+    let error = format!("{:#}", run(config).await.unwrap_err());
+
+    assert!(error.contains("build.out"), "{error}");
+    assert!(bucket.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sends_content_length_for_empty_files() {
     struct Case {
         compression: Compression,

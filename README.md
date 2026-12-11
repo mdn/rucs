@@ -1,6 +1,6 @@
 # rucs
 
-Rust Uploader for Cloud Storage: uploads a directory to Google Cloud Storage.
+Rust Uploader for Cloud Storage: uploads a directory or single files to Google Cloud Storage.
 
 - Uploads each file with one `PUT` per attempt.
 - Mixes folders randomly to avoid `429 SlowDown` on sequential keys, and uploads the largest file of each folder first (`--order large-seed`), so that concurrent writes into a new folder rarely fail with `409 FolderAlreadyExists`. `--order seed|spread|random` select other sequences.
@@ -51,6 +51,21 @@ rucs rsync -r <source-dir> gs://<bucket>/<prefix> --skip-unchanged
 - It needs `storage.objects.list`. If listing fails, a warning is printed and every file is uploaded; with `--delete-unmatched-destination-objects`, the run then fails after the upload, as it does when that listing fails without `--skip-unchanged`.
 - Together with `--delete-unmatched-destination-objects`, the one listing is reused to find the unmatched objects.
 - The summary shows the skipped files on an `unchanged:` line, which is not counted as uploaded files or bytes. With `--dry-run`, files are read and compared, but nothing is sent: the summary reports how many files would be uploaded and how many are unchanged.
+
+### Copying files
+
+```sh
+rucs cp <file> gs://<bucket>/<object>
+rucs cp <file>... gs://<bucket>/<prefix>/
+```
+
+`rucs cp` uploads single files, with the options of `rucs rsync` except those for deleting, `--skip-unchanged` and `--dry-run`. It takes its arguments from `gcloud storage cp`, and rejects directories (use `rucs rsync -r`) and sources that are not local files.
+
+- A destination that ends with `/`, or names only a bucket, keeps each file's name.
+- Any other destination is the object name of a single file. Unlike `gcloud storage cp`, this does not depend on whether objects already exist below that name.
+- The `Content-Type` follows the object name.
+
+See `rucs cp --help` for all options.
 
 ### Authentication and permissions
 
