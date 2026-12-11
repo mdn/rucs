@@ -6,6 +6,7 @@ use reqwest::Method;
 use reqwest::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 
 use crate::files::Found;
+use crate::payload::Prepare;
 use crate::request::{Shared, object_url, send};
 use crate::tasks::run_all;
 
@@ -24,12 +25,12 @@ pub(crate) async fn upload_all(shared: &Arc<Shared>, files: Vec<Found>) -> Resul
 
 async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
     let config = &shared.config;
-    let body = {
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))
-        })
-        .await??
+    let payload = {
+        let prepare = Prepare {
+            path: path.to_owned(),
+            crc32c: config.crc32c,
+        };
+        tokio::task::spawn_blocking(move || prepare.run()).await??
     };
     let url = object_url(&shared.remote.base_url, &config.bucket, &config.prefix, key)?;
     let content_type = mime_guess::from_path(path).first_or_octet_stream();
@@ -39,8 +40,11 @@ async fn upload(shared: &Shared, path: &Path, key: &str) -> Result<()> {
         .request(Method::PUT, url)
         .header(CONTENT_TYPE, content_type.as_ref())
         // hyper omits it for empty bodies, which Cloud Storage rejects with 411.
-        .header(CONTENT_LENGTH, body.len())
-        .body(body);
+        .header(CONTENT_LENGTH, payload.body.len())
+        .body(payload.body);
+    if let Some(crc32c) = &payload.crc32c {
+        request = request.header("x-goog-hash", format!("crc32c={crc32c}"));
+    }
     if let Some(cache_control) = &shared.remote.cache_control {
         request = request.header(CACHE_CONTROL, cache_control);
     }

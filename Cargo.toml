@@ -18,7 +18,9 @@ unsafe_code = "forbid"
 
 [dependencies]
 anyhow = "1.0.104"
+base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
+crc32c = "0.6.9"
 fastrand = "2.5.0"
 mime_guess = "2.0.5"
 percent-encoding = "2.3.2"
