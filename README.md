@@ -11,6 +11,7 @@ Rust Uploader for Cloud Storage: uploads a directory or single files to Google C
 - With `--delete-unmatched-destination-objects`, deletes the objects at the destination that were not uploaded, but only after every upload succeeded (see below).
 - With `--skip-unchanged`, skips files that the destination already holds unchanged (see below).
 - Reports files/s and MB/s every few seconds, optionally as JSON Lines via `--stats-file`.
+- `rucs rsync` uploads to several destinations at once, reading and compressing each file only once (see below).
 
 ## Usage
 
@@ -21,6 +22,21 @@ rucs rsync -r <source-dir> gs://<bucket>/<prefix> --cache-control "public, max-a
 `rucs rsync` takes its arguments from `gcloud storage rsync`, and rejects those it does not support: `-r` is required, the source must be a local directory, and the destination a `gs://` URL.
 
 `--dry-run` uploads and deletes nothing, and reports how many files would be uploaded.
+
+### Uploading to several destinations
+
+```sh
+rucs rsync -r <source-dir> gs://<bucket-1>/<prefix> gs://<bucket-2>/<prefix>
+```
+
+Unlike `gcloud storage rsync`, `rucs rsync` accepts more than one destination, for example one bucket per region. Each file is read, compressed and checksummed once, and then sent to every destination.
+
+- Every option applies to each destination, and `--skip-unchanged` compares each file with the listing of each destination separately.
+- Each destination adapts its own concurrency limit within `--min-concurrency` and `--max-concurrency`, as backpressure is per bucket. Progress samples, `--stats-file` and the summary add up the files, bytes and concurrency of all destinations.
+- With `--delete-unmatched-destination-objects`, nothing is deleted in any destination unless every file reached every destination.
+- A `401`, `403` or `404` from any destination aborts the uploads to all of them.
+- Destinations must not overlap: the same bucket is only accepted with prefixes that are not below one another.
+- With several destinations, messages and the dry-run list of unmatched objects name objects as `gs://<bucket>/<object>`.
 
 ### Deleting unmatched objects
 
