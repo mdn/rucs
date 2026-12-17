@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -15,6 +16,22 @@ use crate::config::{Config, Target};
 use crate::limiter::Limiter;
 use crate::stats::Stats;
 
+/// The token must not travel in clear text, except to a local emulator.
+fn check_scheme(endpoint: &Url) -> Result<()> {
+    let loopback = endpoint.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    match endpoint.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        _ => bail!("endpoint {endpoint} must use https (http is only allowed for loopback hosts)"),
+    }
+}
+
 /// Where and how requests are sent: the parts of `Config` that need parsing.
 pub(crate) struct Remote {
     pub(crate) base_url: Url,
@@ -29,6 +46,7 @@ impl Remote {
         if base_url.cannot_be_a_base() {
             bail!("endpoint {base_url} cannot be a base URL");
         }
+        check_scheme(&base_url)?;
         let cache_control = config
             .cache_control
             .as_deref()
@@ -477,6 +495,77 @@ mod tests {
         ];
         for case in cases {
             assert_eq!(case.cause.to_string(), case.expected);
+        }
+    }
+
+    #[test]
+    fn endpoint_must_use_https_unless_loopback() {
+        struct Case {
+            endpoint: &'static str,
+            accepted: bool,
+        }
+        let cases = [
+            Case {
+                endpoint: "https://storage.googleapis.com",
+                accepted: true,
+            },
+            Case {
+                endpoint: "https://emulator.example:4443",
+                accepted: true,
+            },
+            Case {
+                endpoint: "https://127.0.0.1:4443",
+                accepted: true,
+            },
+            Case {
+                endpoint: "http://127.0.0.1:4443",
+                accepted: true,
+            },
+            Case {
+                endpoint: "http://127.1.2.3",
+                accepted: true,
+            },
+            Case {
+                endpoint: "http://localhost:4443",
+                accepted: true,
+            },
+            Case {
+                endpoint: "http://[::1]:4443",
+                accepted: true,
+            },
+            Case {
+                endpoint: "http://storage.googleapis.com",
+                accepted: false,
+            },
+            Case {
+                endpoint: "http://10.0.0.1",
+                accepted: false,
+            },
+            Case {
+                endpoint: "http://localhost.example",
+                accepted: false,
+            },
+            Case {
+                endpoint: "http://127.0.0.1.example",
+                accepted: false,
+            },
+            Case {
+                endpoint: "http://[2001:db8::1]",
+                accepted: false,
+            },
+            Case {
+                endpoint: "ftp://localhost",
+                accepted: false,
+            },
+        ];
+        for case in cases {
+            let url = Url::parse(case.endpoint).unwrap();
+            assert_eq!(
+                check_scheme(&url).is_ok(),
+                case.accepted,
+                "{}",
+                case.endpoint
+            );
         }
     }
 

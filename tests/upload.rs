@@ -269,7 +269,12 @@ async fn fails_on_unusable_endpoints() {
         Case {
             name: "unsupported scheme",
             endpoint: "ftp://127.0.0.1".into(),
-            expected: "URL scheme is not allowed",
+            expected: "must use https",
+        },
+        Case {
+            name: "plain http to a remote host",
+            endpoint: "http://storage.example.com".into(),
+            expected: "must use https",
         },
         // Windows keeps retrying a refused connect for ~2s, past the request timeout.
         #[cfg(not(windows))]
