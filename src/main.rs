@@ -68,17 +68,15 @@ struct Rsync {
 }
 
 #[derive(Args)]
+#[command(override_usage = "rucs cp [OPTIONS] <SOURCE>... <DESTINATION>...")]
 struct Cp {
     /// Not supported: `rucs rsync -r` uploads directories.
     #[arg(short, long, hide = true)]
     recursive: bool,
 
-    /// Files to upload.
-    #[arg(required = true)]
-    sources: Vec<PathBuf>,
-
-    /// Destination, as `gs://<bucket>/<object>` for one file, or `gs://<bucket>[/<prefix>/]` to keep the file names.
-    destination: String,
+    /// Files to upload, then one or more destinations: `gs://<bucket>/<object>` for one file, or `gs://<bucket>[/<prefix>/]` to keep the file names.
+    #[arg(required = true, num_args = 2.., value_name = "PATH")]
+    paths: Vec<String>,
 
     #[command(flatten)]
     options: Options,
@@ -177,10 +175,45 @@ fn is_remote(path: &Path) -> bool {
 
 /// Names the object of each source: the destination itself, or the file name
 /// below it if it ends with `/` or is a whole bucket.
-fn copy_targets(sources: Vec<PathBuf>, destination: &str) -> Result<(Vec<Target>, Source)> {
+/// Splits `cp` arguments into sources and the trailing `gs://` destinations.
+///
+/// Sources must be local, so the first argument is a source even if it is remote, to be rejected as one.
+fn split_copy_paths(mut paths: Vec<String>) -> (Vec<PathBuf>, Vec<String>) {
+    let split = paths
+        .iter()
+        .rposition(|path| !path.starts_with("gs://"))
+        .map_or(1, |last_source| last_source + 1)
+        .min(paths.len() - 1);
+    let destinations = paths.split_off(split);
+    (paths.into_iter().map(PathBuf::from).collect(), destinations)
+}
+
+/// The target of each destination, which must all name the objects alike.
+fn copy_targets(sources: Vec<PathBuf>, destinations: &[String]) -> Result<(Vec<Target>, Source)> {
     if sources.iter().any(|source| is_remote(source)) {
         bail!("sources must be local files");
     }
+    let mut targets = Vec::with_capacity(destinations.len());
+    let mut named: Option<Vec<(PathBuf, String)>> = None;
+    for destination in destinations {
+        let (target, files) = copy_target(sources.clone(), destination)?;
+        match &named {
+            Some(named) if *named != files => {
+                bail!("destinations must name the uploaded objects alike")
+            }
+            Some(_) => {}
+            None => named = Some(files),
+        }
+        targets.push(target);
+    }
+    check_overlaps(&targets)?;
+    Ok((targets, Source::Files(named.unwrap_or_default())))
+}
+
+fn copy_target(
+    sources: Vec<PathBuf>,
+    destination: &str,
+) -> Result<(Target, Vec<(PathBuf, String)>)> {
     let (bucket, prefix) = parse_destination(destination)?;
     let (prefix, name) = match prefix {
         Some(object) if !destination.ends_with('/') => {
@@ -216,7 +249,7 @@ fn copy_targets(sources: Vec<PathBuf>, destination: &str) -> Result<(Vec<Target>
         prefix,
         delete_unmatched: None,
     };
-    Ok((vec![target], Source::Files(files)))
+    Ok((target, files))
 }
 
 /// Rejects targets that share objects, which one would overwrite or delete in the other.
@@ -288,7 +321,8 @@ impl Cp {
         if self.recursive {
             bail!("cp does not upload directories; use `rucs rsync -r`");
         }
-        let upload = copy_targets(self.sources, &self.destination)?;
+        let (sources, destinations) = split_copy_paths(self.paths);
+        let upload = copy_targets(sources, &destinations)?;
         self.options.into_config(upload, false, false).await
     }
 }
@@ -430,7 +464,7 @@ mod tests {
         ];
         for case in cases {
             let sources = case.sources.iter().map(PathBuf::from).collect();
-            let actual = copy_targets(sources, case.destination).ok();
+            let actual = copy_targets(sources, &[case.destination.to_owned()]).ok();
             let actual = actual.as_ref().map(|(targets, source)| {
                 let prefix = targets[0].prefix.as_str();
                 let Source::Files(files) = source else {
@@ -447,6 +481,89 @@ mod tests {
                 "{:?} to {}",
                 case.sources, case.destination
             );
+        }
+    }
+
+    #[test]
+    fn copy_paths_end_with_the_destinations() {
+        struct Case {
+            paths: &'static [&'static str],
+            sources: &'static [&'static str],
+            destinations: &'static [&'static str],
+        }
+        let cases = [
+            Case {
+                paths: &["a", "gs://one/"],
+                sources: &["a"],
+                destinations: &["gs://one/"],
+            },
+            Case {
+                paths: &["a", "b", "gs://one/", "gs://two/"],
+                sources: &["a", "b"],
+                destinations: &["gs://one/", "gs://two/"],
+            },
+            Case {
+                paths: &["gs://one/a", "gs://two/"],
+                sources: &["gs://one/a"],
+                destinations: &["gs://two/"],
+            },
+            Case {
+                paths: &["a", "gs://one/", "b", "gs://two/"],
+                sources: &["a", "gs://one/", "b"],
+                destinations: &["gs://two/"],
+            },
+            Case {
+                paths: &["a", "b"],
+                sources: &["a"],
+                destinations: &["b"],
+            },
+        ];
+        for case in cases {
+            let paths = case.paths.iter().map(|path| (*path).to_owned()).collect();
+            let (sources, destinations) = split_copy_paths(paths);
+            let sources: Vec<_> = sources.iter().map(|s| s.to_str().unwrap()).collect();
+            assert_eq!(sources, case.sources, "{:?}", case.paths);
+            assert_eq!(destinations, case.destinations, "{:?}", case.paths);
+        }
+    }
+
+    #[test]
+    fn copies_to_several_destinations_name_the_objects_alike() {
+        struct Case {
+            sources: &'static [&'static str],
+            destinations: &'static [&'static str],
+            /// The error, or `None` if accepted.
+            error: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                sources: &["out/a.html", "b.css"],
+                destinations: &["gs://one/site/", "gs://two/"],
+                error: None,
+            },
+            Case {
+                sources: &["out/build.html"],
+                destinations: &["gs://one/site/index.html", "gs://two/index.html"],
+                error: None,
+            },
+            Case {
+                sources: &["out/build.html"],
+                destinations: &["gs://one/site/", "gs://two/index.html"],
+                error: Some("destinations must name the uploaded objects alike"),
+            },
+            Case {
+                sources: &["a.html"],
+                destinations: &["gs://one/site/", "gs://one/site/static/"],
+                error: Some("destinations gs://one/site and gs://one/site/static overlap"),
+            },
+        ];
+        for case in cases {
+            let sources = case.sources.iter().map(PathBuf::from).collect();
+            let destinations: Vec<_> = case.destinations.iter().map(|d| (*d).to_owned()).collect();
+            let actual = copy_targets(sources, &destinations)
+                .err()
+                .map(|error| format!("{error:#}"));
+            assert_eq!(actual.as_deref(), case.error, "{:?}", case.destinations);
         }
     }
 
