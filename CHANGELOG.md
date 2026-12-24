@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.1](https://github.com/mdn/rucs/compare/v0.1.0...v0.1.1) (2026-12-24)
+
+
+### Miscellaneous
+
+* **deps:** bump the cargo group with 6 updates ([#42](https://github.com/mdn/rucs/issues/42)) ([71e72d3](https://github.com/mdn/rucs/commit/71e72d3d603644d363aa83b7ce1e50e66dae7d6d))
+* **deps:** bump tokio from 1.54.2 to 1.55.0 in the cargo group ([#46](https://github.com/mdn/rucs/issues/46)) ([4255c13](https://github.com/mdn/rucs/commit/4255c13e9f8d1256ae1c92f9462ff3ad1776b556))
+* **deps:** bump walkdir from 2.5.0 to 3.1.1 ([#43](https://github.com/mdn/rucs/issues/43)) ([baf3bef](https://github.com/mdn/rucs/commit/baf3bef26269db48de4fa998cd9960bd1d3635cb))
+
 ## 0.1.0 (2026-12-11)
 
 
