@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 
@@ -16,9 +16,21 @@ pub(crate) fn backoff(base: Duration, attempt: u32) -> Duration {
     ceiling.mul_f64(fastrand::f64())
 }
 
+/// The server's `Retry-After` (delay-seconds or HTTP-date), capped at the maximum delay.
 pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let seconds: u64 = headers.get(RETRY_AFTER)?.to_str().ok()?.parse().ok()?;
-    Some(Duration::from_secs(seconds).min(MAX_BACKOFF))
+    retry_after_at(headers, SystemTime::now())
+}
+
+fn retry_after_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    let delay = match value.parse::<u64>() {
+        Ok(seconds) => Duration::from_secs(seconds),
+        Err(_) => httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(now)
+            .unwrap_or_default(),
+    };
+    Some(delay.min(MAX_BACKOFF))
 }
 
 #[cfg(test)]
@@ -86,6 +98,8 @@ mod tests {
             header: Option<&'static str>,
             expected: Option<Duration>,
         }
+        // Wed, 21 Oct 2026 07:28:00 GMT
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_792_567_680);
         let cases = [
             Case {
                 name: "seconds",
@@ -103,9 +117,24 @@ mod tests {
                 expected: Some(MAX_BACKOFF),
             },
             Case {
-                name: "http date",
+                name: "http date within the cap",
+                header: Some("Wed, 21 Oct 2026 07:28:10 GMT"),
+                expected: Some(Duration::from_secs(10)),
+            },
+            Case {
+                name: "http date beyond the cap",
+                header: Some("Wed, 21 Oct 2026 08:28:00 GMT"),
+                expected: Some(MAX_BACKOFF),
+            },
+            Case {
+                name: "http date now",
                 header: Some("Wed, 21 Oct 2026 07:28:00 GMT"),
-                expected: None,
+                expected: Some(Duration::ZERO),
+            },
+            Case {
+                name: "http date in the past",
+                header: Some("Wed, 21 Oct 2026 07:27:00 GMT"),
+                expected: Some(Duration::ZERO),
             },
             Case {
                 name: "garbage",
@@ -128,7 +157,12 @@ mod tests {
             if let Some(value) = case.header {
                 headers.insert(RETRY_AFTER, HeaderValue::from_static(value));
             }
-            assert_eq!(retry_after(&headers), case.expected, "{}", case.name);
+            assert_eq!(
+                retry_after_at(&headers, now),
+                case.expected,
+                "{}",
+                case.name
+            );
         }
     }
 }
