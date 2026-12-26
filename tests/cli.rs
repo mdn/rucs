@@ -658,6 +658,43 @@ async fn rejects_invalid_arguments_before_uploading() {
             code: 1,
             stderr: "--min-concurrency (9) must not exceed --max-concurrency (8)",
         },
+        Case {
+            name: "non-recursive rm",
+            args: &["rm", "gs://bucket/a", "--token", "secret"],
+            code: 2,
+            stderr: "--recursive",
+        },
+        Case {
+            name: "rm without prefix",
+            args: &["rm", "-r", "--token", "secret"],
+            code: 2,
+            stderr: "Usage:",
+        },
+        Case {
+            name: "rm of a whole bucket",
+            args: &["rm", "-r", "gs://bucket/", "--token", "secret"],
+            code: 1,
+            stderr: "rm needs a prefix, not a whole bucket: gs://bucket/",
+        },
+        Case {
+            name: "rm of overlapping prefixes",
+            args: &[
+                "rm",
+                "-r",
+                "gs://bucket/a",
+                "gs://bucket/a/b",
+                "--token",
+                "x",
+            ],
+            code: 1,
+            stderr: "destinations gs://bucket/a and gs://bucket/a/b overlap",
+        },
+        Case {
+            name: "upload options on rm",
+            args: &["rm", "-r", "gs://bucket/a", "--gzip-level", "6"],
+            code: 2,
+            stderr: "unexpected argument '--gzip-level'",
+        },
     ];
     for case in cases {
         let output = rucs().args(case.args).output().await.unwrap();

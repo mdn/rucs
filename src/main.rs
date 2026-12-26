@@ -10,7 +10,7 @@ use rucs::limiter::Bounds;
 use rucs::order::Order;
 use rucs::{
     Compression, Config, DEFAULT_BACKOFF_BASE, DEFAULT_ENDPOINT, DeleteUnmatched, Prefix, Source,
-    Target, run,
+    Target, remove, run,
 };
 
 /// Rust Uploader for Cloud Storage.
@@ -27,6 +27,8 @@ enum Command {
     Rsync(Rsync),
     /// Upload files to Cloud Storage, like `gcloud storage cp`.
     Cp(Cp),
+    /// Delete every object below prefixes, like `gcloud storage rm -r`.
+    Rm(Rm),
 }
 
 #[derive(Args)]
@@ -82,13 +84,27 @@ struct Cp {
     options: Options,
 }
 
+#[derive(Args)]
+struct Rm {
+    /// Delete every object below the prefixes. Required: deleting single objects is not supported.
+    #[arg(short, long, required = true)]
+    recursive: bool,
+
+    /// Prefixes to delete, as `gs://<bucket>/<prefix>`; never a whole bucket.
+    #[arg(required = true, value_name = "URL")]
+    urls: Vec<String>,
+
+    /// Delete nothing; list every object and folder that would be deleted.
+    #[arg(long)]
+    dry_run: bool,
+
+    #[command(flatten)]
+    requests: Requests,
+}
+
 /// Options of every upload.
 #[derive(Args)]
 struct Options {
-    /// OAuth access token; for the default endpoint only, falls back to `gcloud auth print-access-token`.
-    #[arg(long, env = "GCS_ACCESS_TOKEN", hide_env_values = true)]
-    token: Option<String>,
-
     /// `Cache-Control` value for every object.
     #[arg(long)]
     cache_control: Option<String>,
@@ -105,6 +121,25 @@ struct Options {
     #[arg(long)]
     no_crc32c: bool,
 
+    /// Upload sequence: `*seed` write one file per folder first, `spread` spaces the files of a folder evenly.
+    #[arg(long, value_enum, default_value_t)]
+    order: Order,
+
+    /// Write the throughput samples and a final summary to this JSON Lines file.
+    #[arg(long)]
+    stats_file: Option<PathBuf>,
+
+    #[command(flatten)]
+    requests: Requests,
+}
+
+/// Options of every command that sends requests.
+#[derive(Args)]
+struct Requests {
+    /// OAuth access token; for the default endpoint only, falls back to `gcloud auth print-access-token`.
+    #[arg(long, env = "GCS_ACCESS_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+
     /// Initial number of concurrent requests.
     #[arg(long, default_value_t = 128, value_parser = positive_usize())]
     concurrency: usize,
@@ -117,11 +152,7 @@ struct Options {
     #[arg(long, default_value_t = 2048, value_parser = positive_usize())]
     max_concurrency: usize,
 
-    /// Upload sequence: `*seed` write one file per folder first, `spread` spaces the files of a folder evenly.
-    #[arg(long, value_enum, default_value_t)]
-    order: Order,
-
-    /// Attempts per object before giving up.
+    /// Attempts per request before giving up.
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
     max_attempts: u32,
 
@@ -132,10 +163,6 @@ struct Options {
     /// Seconds between throughput samples.
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
     stats_interval: u64,
-
-    /// Write the throughput samples and a final summary to this JSON Lines file.
-    #[arg(long)]
-    stats_file: Option<PathBuf>,
 
     /// Cloud Storage endpoint (XML and JSON API); must use https, except for loopback hosts.
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
@@ -357,7 +384,6 @@ impl Options {
         }
     }
 
-    /// Validates the arguments before falling back to `gcloud` for the token.
     async fn into_config(
         self,
         (targets, source): (Vec<Target>, Source),
@@ -365,6 +391,24 @@ impl Options {
         skip_unchanged: bool,
     ) -> Result<Config> {
         let compression = self.compression();
+        Ok(Config {
+            cache_control: self.cache_control,
+            compression,
+            crc32c: !self.no_crc32c,
+            order: self.order,
+            stats_file: self.stats_file,
+            dry_run,
+            skip_unchanged,
+            ..self.requests.into_config(targets, source).await?
+        })
+    }
+}
+
+impl Requests {
+    /// Validates the arguments before falling back to `gcloud` for the token.
+    ///
+    /// The upload options are left at the defaults of `gcloud storage`.
+    async fn into_config(self, targets: Vec<Target>, source: Source) -> Result<Config> {
         let concurrency =
             Bounds::new(self.concurrency, self.min_concurrency, self.max_concurrency)?;
         let token = match token_source(&self.endpoint, self.token)? {
@@ -376,18 +420,50 @@ impl Options {
             targets,
             endpoint: self.endpoint,
             token: token.into(),
-            cache_control: self.cache_control,
-            compression,
-            crc32c: !self.no_crc32c,
+            cache_control: None,
+            compression: Compression::None,
+            crc32c: true,
             concurrency,
-            order: self.order,
+            order: Order::default(),
             max_attempts: self.max_attempts,
             backoff_base: DEFAULT_BACKOFF_BASE,
             timeout: Duration::from_secs(self.timeout),
             stats_interval: Duration::from_secs(self.stats_interval),
-            stats_file: self.stats_file,
-            dry_run,
-            skip_unchanged,
+            stats_file: None,
+            dry_run: false,
+            skip_unchanged: false,
+        })
+    }
+}
+
+impl Rm {
+    async fn into_config(self) -> Result<Config> {
+        let targets = self
+            .urls
+            .iter()
+            .map(|url| {
+                let (bucket, prefix) = parse_destination(url)?;
+                let Some(prefix) = prefix else {
+                    bail!("rm needs a prefix, not a whole bucket: {url}");
+                };
+                if prefix.as_str().contains(['*', '?', '[']) {
+                    bail!("rm does not support wildcards: {url}");
+                }
+                Ok(Target {
+                    bucket,
+                    prefix: prefix.as_str().to_owned(),
+                    delete_unmatched: None,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        check_overlaps(&targets)?;
+        // `rm` uploads nothing.
+        let config = self
+            .requests
+            .into_config(targets, Source::Files(Vec::new()));
+        Ok(Config {
+            dry_run: self.dry_run,
+            ..config.await?
         })
     }
 }
@@ -396,6 +472,11 @@ async fn main_inner() -> Result<()> {
     let config = match Cli::parse().command {
         Command::Rsync(rsync) => rsync.into_config().await?,
         Command::Cp(cp) => cp.into_config().await?,
+        Command::Rm(rm) => {
+            let removal = remove(rm.into_config().await?).await?;
+            println!("{removal}");
+            return Ok(());
+        }
     };
     let summary = run(config).await?;
     println!("{summary}");
@@ -423,7 +504,67 @@ mod tests {
         let cli = Cli::try_parse_from(ARGV.into_iter().chain(args.iter().copied())).ok()?;
         match cli.command {
             Command::Rsync(rsync) => Some(rsync),
-            Command::Cp(_) => None,
+            Command::Cp(_) | Command::Rm(_) => None,
+        }
+    }
+
+    #[test]
+    fn rm_takes_prefixes_that_do_not_overlap() {
+        struct Case {
+            urls: &'static [&'static str],
+            /// The error, or `None` if accepted.
+            error: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                urls: &["gs://one/experiments/1", "gs://two/experiments/1/"],
+                error: None,
+            },
+            Case {
+                urls: &["gs://one/a", "gs://one/a-old"],
+                error: None,
+            },
+            Case {
+                urls: &["gs://one"],
+                error: Some("rm needs a prefix, not a whole bucket: gs://one"),
+            },
+            Case {
+                urls: &["gs://one/a", "gs://two/"],
+                error: Some("rm needs a prefix, not a whole bucket: gs://two/"),
+            },
+            Case {
+                urls: &["gs://one/a", "gs://one/a/b"],
+                error: Some("destinations gs://one/a and gs://one/a/b overlap"),
+            },
+            Case {
+                urls: &["gs://one/a/*"],
+                error: Some("rm does not support wildcards: gs://one/a/*"),
+            },
+            Case {
+                urls: &["gs://one/a/../b"],
+                error: Some(
+                    "invalid destination: prefix must not contain empty, `.` or `..` segments",
+                ),
+            },
+            Case {
+                urls: &["one/a"],
+                error: Some("destination must start with gs://"),
+            },
+        ];
+        for case in cases {
+            let argv = ["rucs", "rm", "-r", "--token", "token"];
+            let cli = Cli::try_parse_from(argv.iter().chain(case.urls)).unwrap();
+            let Command::Rm(rm) = cli.command else {
+                panic!("not rm");
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let actual = runtime
+                .block_on(rm.into_config())
+                .err()
+                .map(|error| format!("{error:#}"));
+            assert_eq!(actual.as_deref(), case.error, "{:?}", case.urls);
         }
     }
 

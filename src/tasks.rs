@@ -24,8 +24,14 @@ impl<R> Finished<R> {
 
     /// Fails with `summary` and the first failures, if there are any.
     pub(crate) fn into_result(self, summary: impl FnOnce(usize) -> String) -> Result<Vec<R>> {
+        let (done, result) = self.partition(summary);
+        result.map(|()| done)
+    }
+
+    /// The results, and a failure with `summary` and the first failures, if there are any.
+    pub(crate) fn partition(self, summary: impl FnOnce(usize) -> String) -> (Vec<R>, Result<()>) {
         if self.failures.is_empty() {
-            return Ok(self.done);
+            return (self.done, Ok(()));
         }
         let shown = self
             .failures
@@ -34,7 +40,8 @@ impl<R> Finished<R> {
             .map(|error| format!("  {error:#}"))
             .collect::<Vec<_>>()
             .join("\n");
-        Err(anyhow!("{}:\n{shown}", summary(self.failures.len())))
+        let failure = anyhow!("{}:\n{shown}", summary(self.failures.len()));
+        (self.done, Err(failure))
     }
 }
 

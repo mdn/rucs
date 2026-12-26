@@ -25,6 +25,11 @@ pub struct Stats {
     retry_causes: Mutex<BTreeMap<String, u64>>,
     failed: AtomicU64,
     unchanged: AtomicU64,
+    /// Settled deletions of objects and folders, failed or not.
+    pub(crate) deletions: AtomicU64,
+    pub(crate) failed_deletions: AtomicU64,
+    /// Listing requests sent, which are billed per request.
+    pub(crate) listings: AtomicU64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -77,14 +82,14 @@ pub struct Summary {
 
 /// The concurrency of every target, added up.
 #[derive(Clone, Copy, Default)]
-struct Concurrency {
-    limit: usize,
-    in_flight: usize,
-    decreases: u64,
+pub(crate) struct Concurrency {
+    pub(crate) limit: usize,
+    pub(crate) in_flight: usize,
+    pub(crate) decreases: u64,
 }
 
 impl Concurrency {
-    fn of(limiters: &[Arc<Limiter>]) -> Self {
+    pub(crate) fn of(limiters: &[Arc<Limiter>]) -> Self {
         limiters.iter().fold(Self::default(), |sum, limiter| Self {
             limit: sum.limit + limiter.limit(),
             in_flight: sum.in_flight + limiter.in_flight(),
@@ -122,6 +127,21 @@ impl Stats {
 
     pub fn unchanged(&self) {
         self.unchanged.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The number of retries, and how many each cause caused.
+    pub(crate) fn retry_totals(&self) -> (u64, BTreeMap<String, u64>) {
+        (
+            self.retries.load(Ordering::Relaxed),
+            self.retry_causes.lock().unwrap().clone(),
+        )
+    }
+
+    pub fn deleted(&self, succeeded: bool) {
+        self.deletions.fetch_add(1, Ordering::Relaxed);
+        if !succeeded {
+            self.failed_deletions.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -182,6 +202,28 @@ fn write_unchanged(f: &mut std::fmt::Formatter<'_>, upload: &UploadTotals) -> st
             "\n  unchanged: {} files already in the destination",
             upload.unchanged
         )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_retries(
+    f: &mut std::fmt::Formatter<'_>,
+    retries: u64,
+    decreases: u64,
+    final_limit: usize,
+    causes: &BTreeMap<String, u64>,
+) -> std::fmt::Result {
+    write!(
+        f,
+        "  retries: {retries}, concurrency decreases: {decreases}, final concurrency limit: {final_limit}"
+    )?;
+    if !causes.is_empty() {
+        let causes = causes
+            .iter()
+            .map(|(cause, count)| format!("{cause} x{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(f, "\n  retry causes: {causes}")?;
     }
     Ok(())
 }
@@ -251,20 +293,13 @@ impl std::fmt::Display for Summary {
             upload.wire_bytes as f64 / MB,
             upload.raw_bytes as f64 / MB
         )?;
-        write!(
+        write_retries(
             f,
-            "  retries: {}, concurrency decreases: {}, final concurrency limit: {}",
-            upload.retries, upload.limit_decreases, upload.final_limit
+            upload.retries,
+            upload.limit_decreases,
+            upload.final_limit,
+            &upload.retry_causes,
         )?;
-        if !upload.retry_causes.is_empty() {
-            let causes = upload
-                .retry_causes
-                .iter()
-                .map(|(cause, count)| format!("{cause} x{count}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            write!(f, "\n  retry causes: {causes}")?;
-        }
         write_unchanged(f, upload)?;
         if let Some(deletion) = &self.deletion {
             write!(
