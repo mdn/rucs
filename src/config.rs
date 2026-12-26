@@ -48,6 +48,40 @@ impl Prefix {
     }
 }
 
+/// A bucket and where in it the files go.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub bucket: String,
+    /// Object name prefix without leading or trailing `/`; empty for the whole bucket.
+    pub prefix: String,
+    /// Delete the objects under the prefix that were not uploaded, after a fully successful upload.
+    pub delete_unmatched: Option<DeleteUnmatched>,
+}
+
+impl Target {
+    /// Whether objects written to one could also belong to the other.
+    pub fn overlaps(&self, other: &Target) -> bool {
+        let below = |a: &str, b: &str| {
+            a.strip_prefix(b)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        self.bucket == other.bucket
+            && (self.prefix.is_empty()
+                || other.prefix.is_empty()
+                || below(&self.prefix, &other.prefix)
+                || below(&other.prefix, &self.prefix))
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.prefix.as_str() {
+            "" => write!(f, "gs://{}", self.bucket),
+            prefix => write!(f, "gs://{}/{prefix}", self.bucket),
+        }
+    }
+}
+
 /// OAuth access token, kept out of `Debug` output.
 #[derive(Clone)]
 pub struct Token(String);
@@ -86,9 +120,8 @@ pub enum Source {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub source: Source,
-    pub bucket: String,
-    /// Object name prefix without leading or trailing `/`; empty for the whole bucket.
-    pub prefix: String,
+    /// Every file goes to each of them; none may overlap another.
+    pub targets: Vec<Target>,
     pub endpoint: String,
     pub token: Token,
     pub cache_control: Option<String>,
@@ -102,8 +135,6 @@ pub struct Config {
     pub timeout: Duration,
     pub stats_interval: Duration,
     pub stats_file: Option<PathBuf>,
-    /// Delete the objects under the prefix that were not uploaded, after a fully successful upload.
-    pub delete_unmatched: Option<DeleteUnmatched>,
     /// Upload and delete nothing; only report what would be.
     pub dry_run: bool,
     /// List the destination first, and skip files whose object has the same size, CRC32C and metadata.
@@ -153,6 +184,57 @@ mod tests {
                 "{:?}",
                 case.prefix
             );
+        }
+    }
+
+    #[test]
+    fn targets_overlap_in_the_same_bucket_at_segment_boundaries() {
+        struct Case {
+            a: (&'static str, &'static str),
+            b: (&'static str, &'static str),
+            expected: bool,
+        }
+        let cases = [
+            Case {
+                a: ("one", "fred"),
+                b: ("two", "fred"),
+                expected: false,
+            },
+            Case {
+                a: ("one", "fred"),
+                b: ("one", "fred"),
+                expected: true,
+            },
+            Case {
+                a: ("one", "fred"),
+                b: ("one", "fred/static"),
+                expected: true,
+            },
+            Case {
+                a: ("one", "fred"),
+                b: ("one", "fred-old"),
+                expected: false,
+            },
+            Case {
+                a: ("one", ""),
+                b: ("one", "fred"),
+                expected: true,
+            },
+            Case {
+                a: ("one", ""),
+                b: ("two", ""),
+                expected: false,
+            },
+        ];
+        let target = |(bucket, prefix): (&str, &str)| Target {
+            bucket: bucket.to_owned(),
+            prefix: prefix.to_owned(),
+            delete_unmatched: None,
+        };
+        for case in cases {
+            let (a, b) = (target(case.a), target(case.b));
+            assert_eq!(a.overlaps(&b), case.expected, "{a} and {b}");
+            assert_eq!(b.overlaps(&a), case.expected, "{b} and {a}");
         }
     }
 

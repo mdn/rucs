@@ -4,7 +4,7 @@ use common::*;
 
 fn deleting(source: &Path, endpoint: String, unmatched: DeleteUnmatched) -> Config {
     let mut config = config(source, endpoint);
-    config.delete_unmatched = Some(unmatched);
+    config.targets[0].delete_unmatched = Some(unmatched);
     config
 }
 
@@ -119,7 +119,7 @@ async fn deletes_from_the_whole_bucket_without_a_prefix() {
     bucket.seed(&STALE);
     let endpoint = serve(Arc::clone(&bucket)).await;
     let mut config = deleting(source.path(), endpoint, unmatched_options(&[]));
-    config.prefix = String::new();
+    config.targets[0].prefix = String::new();
 
     let summary = run(config).await.unwrap();
 

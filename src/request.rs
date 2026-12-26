@@ -11,7 +11,7 @@ use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use tokio::sync::Semaphore;
 
 use crate::backoff::{backoff, retry_after};
-use crate::config::Config;
+use crate::config::{Config, Target};
 use crate::limiter::Limiter;
 use crate::stats::Stats;
 
@@ -45,7 +45,8 @@ impl Remote {
             .default_headers(headers)
             .timeout(config.timeout)
             .connect_timeout(Duration::from_secs(10))
-            .pool_max_idle_per_host(config.concurrency.max())
+            // Every target is on the same endpoint, each with its own limit.
+            .pool_max_idle_per_host(config.concurrency.max() * config.targets.len())
             .build()
             .context("cannot build HTTP client")?;
         Ok(Self {
@@ -64,10 +65,43 @@ impl Remote {
 pub(crate) struct Shared {
     pub(crate) config: Config,
     pub(crate) remote: Remote,
-    pub(crate) limiter: Arc<Limiter>,
+    /// One per target, in the order of `config.targets`: backpressure is per bucket.
+    pub(crate) limiters: Vec<Arc<Limiter>>,
     pub(crate) stats: Arc<Stats>,
     pub(crate) cpu: Semaphore,
     pub(crate) abort: AtomicBool,
+}
+
+impl Shared {
+    pub(crate) fn target(&self, target: usize) -> &Target {
+        &self.config.targets[target]
+    }
+
+    fn several_targets(&self) -> bool {
+        self.config.targets.len() > 1
+    }
+
+    /// Names `target` in messages, if there are several.
+    pub(crate) fn label(&self, target: usize) -> Option<String> {
+        self.several_targets()
+            .then(|| self.target(target).to_string())
+    }
+
+    /// Names `key`, relative to `target`, with the target if there are several.
+    pub(crate) fn describe_key(&self, target: usize, key: &str) -> String {
+        match self.several_targets() {
+            true => format!("{}/{key}", self.target(target)),
+            false => key.to_owned(),
+        }
+    }
+
+    /// Names the object `name` of the bucket of `target`, with the bucket if there are several targets.
+    pub(crate) fn describe_object(&self, target: usize, name: &str) -> String {
+        match self.several_targets() {
+            true => format!("gs://{}/{name}", self.target(target).bucket),
+            false => name.to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,20 +215,22 @@ pub(crate) fn object_url(base: &Url, bucket: &str, prefix: &str, key: &str) -> R
     Ok(url)
 }
 
-/// Sends the request built by `build` until it is accepted, with the shared limiter and backoff.
+/// Sends the request built by `build` until it is accepted, with the limiter of `target` and backoff.
 pub(crate) async fn send(
     shared: &Shared,
+    target: usize,
     operation: Operation,
     build: impl Fn() -> RequestBuilder,
 ) -> Result<Accepted> {
     let config = &shared.config;
+    let limiter = &shared.limiters[target];
     let mut last_reason = String::new();
     for attempt in 0..config.max_attempts {
         if shared.abort.load(Ordering::Relaxed) {
             bail!("aborted");
         }
         let (outcome, generation) = {
-            let permit = shared.limiter.acquire().await;
+            let permit = limiter.acquire().await;
             (
                 classify(build().send().await, operation).await,
                 permit.generation(),
@@ -202,7 +238,7 @@ pub(crate) async fn send(
         };
         match outcome {
             Outcome::Accepted(accepted) => {
-                shared.limiter.on_success();
+                limiter.on_success();
                 return Ok(accepted);
             }
             Outcome::Fatal { reason, abort } => {
@@ -217,7 +253,7 @@ pub(crate) async fn send(
                 after,
             } => {
                 if operation.is_backpressure(cause) {
-                    shared.limiter.on_backpressure(generation);
+                    limiter.on_backpressure(generation);
                 }
                 last_reason = reason;
                 if attempt + 1 == config.max_attempts {
