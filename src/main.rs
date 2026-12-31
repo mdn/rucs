@@ -85,7 +85,7 @@ struct Cp {
 /// Options of every upload.
 #[derive(Args)]
 struct Options {
-    /// OAuth access token; falls back to `gcloud auth print-access-token`.
+    /// OAuth access token; for the default endpoint only, falls back to `gcloud auth print-access-token`.
     #[arg(long, env = "GCS_ACCESS_TOKEN", hide_env_values = true)]
     token: Option<String>,
 
@@ -137,7 +137,7 @@ struct Options {
     #[arg(long)]
     stats_file: Option<PathBuf>,
 
-    /// Cloud Storage endpoint (XML and JSON API).
+    /// Cloud Storage endpoint (XML and JSON API); must use https, except for loopback hosts.
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     endpoint: String,
 }
@@ -262,13 +262,33 @@ fn check_overlaps(targets: &[Target]) -> Result<()> {
     Ok(())
 }
 
-async fn gcloud_token() -> Result<String> {
-    // The Windows SDK ships a batch file, which is only found with its extension.
-    let gcloud = if cfg!(windows) {
-        "gcloud.cmd"
-    } else {
-        "gcloud"
-    };
+// The Windows SDK ships a batch file, which is only found with its extension.
+const GCLOUD: &str = if cfg!(windows) {
+    "gcloud.cmd"
+} else {
+    "gcloud"
+};
+
+#[derive(Debug, PartialEq)]
+enum TokenSource {
+    Given(String),
+    Gcloud,
+}
+
+/// The `gcloud` token is only for Google's endpoint, so a custom one must not receive it.
+fn token_source(endpoint: &str, token: Option<String>) -> Result<TokenSource> {
+    if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
+        return Ok(TokenSource::Given(token));
+    }
+    if endpoint.trim_end_matches('/') == DEFAULT_ENDPOINT {
+        return Ok(TokenSource::Gcloud);
+    }
+    bail!(
+        "a custom --endpoint needs --token or GCS_ACCESS_TOKEN: the gcloud token is only used for {DEFAULT_ENDPOINT}"
+    )
+}
+
+async fn gcloud_token(gcloud: &str) -> Result<String> {
     let output = tokio::process::Command::new(gcloud)
         .args(["auth", "print-access-token"])
         .output()
@@ -347,9 +367,9 @@ impl Options {
         let compression = self.compression();
         let concurrency =
             Bounds::new(self.concurrency, self.min_concurrency, self.max_concurrency)?;
-        let token = match self.token.filter(|token| !token.trim().is_empty()) {
-            Some(token) => token,
-            None => gcloud_token().await?,
+        let token = match token_source(&self.endpoint, self.token)? {
+            TokenSource::Given(token) => token,
+            TokenSource::Gcloud => gcloud_token(GCLOUD).await?,
         };
         Ok(Config {
             source,
@@ -900,6 +920,124 @@ mod tests {
         ];
         for case in cases {
             assert_eq!(parse(case.args).is_some(), case.valid, "{:?}", case.args);
+        }
+    }
+
+    #[test]
+    fn gcloud_token_only_for_the_default_endpoint() {
+        struct Case {
+            name: &'static str,
+            endpoint: &'static str,
+            token: Option<&'static str>,
+            expected: Option<TokenSource>,
+        }
+        let given = |token: &str| Some(TokenSource::Given(token.to_owned()));
+        let cases = [
+            Case {
+                name: "default endpoint without token",
+                endpoint: DEFAULT_ENDPOINT,
+                token: None,
+                expected: Some(TokenSource::Gcloud),
+            },
+            Case {
+                name: "default endpoint with trailing slash",
+                endpoint: "https://storage.googleapis.com/",
+                token: None,
+                expected: Some(TokenSource::Gcloud),
+            },
+            Case {
+                name: "default endpoint with empty token",
+                endpoint: DEFAULT_ENDPOINT,
+                token: Some(" "),
+                expected: Some(TokenSource::Gcloud),
+            },
+            Case {
+                name: "default endpoint with token",
+                endpoint: DEFAULT_ENDPOINT,
+                token: Some("secret"),
+                expected: given("secret"),
+            },
+            Case {
+                name: "custom endpoint with token",
+                endpoint: "https://emulator.example",
+                token: Some("secret"),
+                expected: given("secret"),
+            },
+            Case {
+                name: "custom endpoint without token",
+                endpoint: "https://emulator.example",
+                token: None,
+                expected: None,
+            },
+            Case {
+                name: "custom endpoint with empty token",
+                endpoint: "http://localhost:4443",
+                token: Some(""),
+                expected: None,
+            },
+            Case {
+                name: "lookalike endpoint",
+                endpoint: "https://storage.googleapis.com.example",
+                token: None,
+                expected: None,
+            },
+        ];
+        for case in cases {
+            let actual = token_source(case.endpoint, case.token.map(str::to_owned));
+            match case.expected {
+                Some(expected) => assert_eq!(actual.unwrap(), expected, "{}", case.name),
+                None => {
+                    let error = actual.unwrap_err().to_string();
+                    assert!(
+                        error.contains("custom --endpoint needs --token or GCS_ACCESS_TOKEN"),
+                        "{}: {error}",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gcloud_token_is_read_from_the_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Case {
+            name: &'static str,
+            script: &'static str,
+            expected: Result<&'static str, &'static str>,
+        }
+        let cases = [
+            Case {
+                name: "token",
+                script: "echo ' from-gcloud '",
+                expected: Ok("from-gcloud"),
+            },
+            Case {
+                name: "failure",
+                script: "echo 'not logged in' >&2; exit 1",
+                expected: Err("gcloud auth print-access-token failed: not logged in"),
+            },
+            Case {
+                name: "nothing printed",
+                script: "true",
+                expected: Err("printed an empty token"),
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for case in cases {
+            let path = dir.path().join("gcloud");
+            std::fs::write(&path, format!("#!/bin/sh\n{}\n", case.script)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let actual = gcloud_token(path.to_str().unwrap()).await;
+            match case.expected {
+                Ok(token) => assert_eq!(actual.unwrap(), token, "{}", case.name),
+                Err(message) => {
+                    let error = format!("{:#}", actual.unwrap_err());
+                    assert!(error.contains(message), "{}: {error}", case.name);
+                }
+            }
         }
     }
 }
