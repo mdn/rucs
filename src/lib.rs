@@ -1,4 +1,4 @@
-//! `rucs` is a command-line tool that uploads a directory to Google Cloud Storage.
+//! `rucs` is a command-line tool that uploads a directory to Google Cloud Storage, and deletes prefixes.
 //!
 //! This library only backs the `rucs` binary and its tests. It is not a supported
 //! API and changes without notice between releases; see the
@@ -12,6 +12,7 @@ pub mod limiter;
 #[doc(hidden)]
 pub mod order;
 mod payload;
+mod remove;
 mod request;
 #[doc(hidden)]
 pub mod stats;
@@ -33,6 +34,8 @@ pub use backoff::DEFAULT_BACKOFF_BASE;
 pub use config::{
     Compression, Config, DEFAULT_ENDPOINT, DeleteUnmatched, Prefix, Source, Target, Token,
 };
+#[doc(hidden)]
+pub use remove::{Removal, remove};
 #[doc(hidden)]
 pub use unmatched::Deletion;
 

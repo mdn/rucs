@@ -114,6 +114,12 @@ pub struct Bucket {
     pub ignore_list_offsets: bool,
     pub reject_lists_with: Option<StatusCode>,
     pub reject_deletes_with: Option<StatusCode>,
+    /// Objects whose deletion fails with `400`.
+    pub undeletable: Vec<String>,
+    /// With hierarchical namespace, the folder names (ending with `/`); `None` answers the folders API with `400`.
+    pub folders: Option<Mutex<std::collections::BTreeSet<String>>>,
+    /// Folders in the order they were deleted.
+    pub deleted_folders: Mutex<Vec<String>>,
 }
 
 impl Bucket {
@@ -141,6 +147,29 @@ impl Bucket {
         let mut keys: Vec<_> = self.objects.lock().unwrap().keys().cloned().collect();
         keys.sort();
         keys
+    }
+
+    /// A bucket with hierarchical namespace, holding `keys` and their parent folders.
+    pub fn with_folders(keys: &[&str]) -> Self {
+        let mut folders = std::collections::BTreeSet::new();
+        for key in keys {
+            let mut end = 0;
+            while let Some(slash) = key[end..].find('/') {
+                end += slash + 1;
+                folders.insert(key[..end].to_owned());
+            }
+        }
+        let bucket = Self {
+            folders: Some(Mutex::new(folders)),
+            ..Self::default()
+        };
+        bucket.seed(keys);
+        bucket
+    }
+
+    pub fn folder_names(&self) -> Vec<String> {
+        let folders = self.folders.as_ref().unwrap().lock().unwrap();
+        folders.iter().cloned().collect()
     }
 }
 
@@ -268,6 +297,18 @@ pub async fn list_objects(
         })
         .collect();
     listed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut prefixes = std::collections::BTreeSet::new();
+    if query.get("delimiter").is_some_and(|d| d == "/") {
+        listed.retain(|(name, _)| match name[prefix.len()..].find('/') {
+            Some(slash) => {
+                prefixes.insert(name[..prefix.len() + slash + 1].to_owned());
+                false
+            }
+            None => true,
+        });
+    }
+    // On the first page only, which real listings do not guarantee.
+    let prefixes: Vec<_> = prefixes.into_iter().filter(|_| start == 0).collect();
     let items: Vec<_> = listed
         .iter()
         .skip(start)
@@ -286,7 +327,65 @@ pub async fn list_objects(
             objects.remove(key);
         }
     }
+    Json(serde_json::json!({"items": items, "prefixes": prefixes, "nextPageToken": next}))
+        .into_response()
+}
+
+pub async fn list_folders(
+    State(bucket): State<Arc<Bucket>>,
+    UrlPath(_bucket): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(folders) = &bucket.folders else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    bucket.lists.fetch_add(1, Ordering::SeqCst);
+    let prefix = query.get("prefix").cloned().unwrap_or_default();
+    let delimited = query.get("delimiter").is_some_and(|d| d == "/");
+    let start: usize = query
+        .get("pageToken")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let size = bucket.list_page_size.unwrap_or(1000);
+    let listed: Vec<String> = folders
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|name| name.starts_with(&prefix))
+        .filter(|name| query.get("startOffset").is_none_or(|start| *name >= start))
+        .filter(|name| query.get("endOffset").is_none_or(|end| *name < end))
+        // With a delimiter, the prefix itself and the folders one level below it.
+        .filter(|name| !delimited || !name[prefix.len()..].trim_end_matches('/').contains('/'))
+        .cloned()
+        .collect();
+    let items: Vec<_> = listed
+        .iter()
+        .skip(start)
+        .take(size)
+        .map(|name| serde_json::json!({"name": name}))
+        .collect();
+    let next = (start + size < listed.len()).then(|| (start + size).to_string());
     Json(serde_json::json!({"items": items, "nextPageToken": next})).into_response()
+}
+
+pub async fn delete_folder(
+    State(bucket): State<Arc<Bucket>>,
+    UrlPath((_bucket, folder)): UrlPath<(String, String)>,
+) -> Response {
+    let Some(folders) = &bucket.folders else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut folders = folders.lock().unwrap();
+    if !folders.contains(&folder) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let below = |name: &String| name.starts_with(&folder) && *name != folder;
+    if folders.iter().any(below) || bucket.objects.lock().unwrap().keys().any(below) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    folders.remove(&folder);
+    bucket.deleted_folders.lock().unwrap().push(folder);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn delete_object(
@@ -297,6 +396,9 @@ pub async fn delete_object(
     bucket.deletes.fetch_add(1, Ordering::SeqCst);
     if let Some(status) = bucket.reject_deletes_with {
         return status.into_response();
+    }
+    if bucket.undeletable.contains(&key) {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let mut objects = bucket.objects.lock().unwrap();
     let Some(object) = objects.get(&key) else {
@@ -315,6 +417,11 @@ pub async fn delete_object(
 pub async fn serve(bucket: Arc<Bucket>) -> String {
     let app = Router::new()
         .route("/storage/v1/b/{bucket}/o", get(list_objects))
+        .route("/storage/v1/b/{bucket}/folders", get(list_folders))
+        .route(
+            "/storage/v1/b/{bucket}/folders/{folder}",
+            axum::routing::delete(delete_folder),
+        )
         .route("/{bucket}/{*key}", put(put_object).delete(delete_object))
         .with_state(bucket);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -333,6 +440,23 @@ pub async fn serve_buckets(buckets: &[(&str, Arc<Bucket>)]) -> String {
             get(
                 move |State(buckets): State<Buckets>, UrlPath(name): UrlPath<String>, query| async move {
                     list_objects(bucket(&buckets, &name), UrlPath(name), query).await
+                },
+            ),
+        )
+        .route(
+            "/storage/v1/b/{bucket}/folders",
+            get(
+                move |State(buckets): State<Buckets>, UrlPath(name): UrlPath<String>, query| async move {
+                    list_folders(bucket(&buckets, &name), UrlPath(name), query).await
+                },
+            ),
+        )
+        .route(
+            "/storage/v1/b/{bucket}/folders/{folder}",
+            axum::routing::delete(
+                move |State(buckets): State<Buckets>,
+                      UrlPath((name, folder)): UrlPath<(String, String)>| async move {
+                    delete_folder(bucket(&buckets, &name), UrlPath((name, folder))).await
                 },
             ),
         )
