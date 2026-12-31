@@ -39,8 +39,11 @@ impl<R> Finished<R> {
 }
 
 /// Runs `job` for each item as a task, until the items run out or the run is aborted.
+///
+/// The tasks are bounded by the limit of `target`, or by the lowest limit if they write to every target.
 pub(crate) async fn run_all<T, R, Job>(
     shared: &Arc<Shared>,
+    target: Option<usize>,
     items: impl IntoIterator<Item = T>,
     job: impl Fn(Arc<Shared>, T) -> Job,
 ) -> Finished<R>
@@ -52,10 +55,19 @@ where
         done: Vec::new(),
         failures: Vec::new(),
     };
+    let limit = || match target {
+        Some(target) => shared.limiters[target].limit(),
+        None => shared
+            .limiters
+            .iter()
+            .map(|limiter| limiter.limit())
+            .min()
+            .unwrap_or(1),
+    };
     let mut tasks = JoinSet::new();
     for item in items {
         // Tasks buffer their payload before acquiring a permit, so bound them by the current limit.
-        while tasks.len() >= shared.limiter.limit() * 2 {
+        while tasks.len() >= limit() * 2 {
             if let Some(joined) = tasks.join_next().await {
                 finished.record(joined);
             }

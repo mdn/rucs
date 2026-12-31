@@ -336,6 +336,63 @@ async fn lists_unmatched_objects_in_full_only_in_dry_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn uploads_to_several_destinations_and_names_their_unmatched_objects() {
+    struct Case {
+        name: &'static str,
+        args: &'static [&'static str],
+        stdout: &'static [&'static str],
+        remaining: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            name: "dry run",
+            args: &["--dry-run"],
+            stdout: &[
+                "gs://bucket/a/old.txt\n",
+                "gs://bucket/b/old.txt\n",
+                "Would upload 4 files to 2 destinations (dry run)",
+            ],
+            remaining: &["a/old.txt", "b/old.txt"],
+        },
+        Case {
+            name: "delete",
+            args: &[],
+            stdout: &["Uploaded 4 files to 2 destinations in"],
+            remaining: &[
+                "a/docs/index.html",
+                "a/robots.txt",
+                "b/docs/index.html",
+                "b/robots.txt",
+            ],
+        },
+    ];
+    for case in cases {
+        let source = tempfile::tempdir().unwrap();
+        write_source(source.path());
+        let bucket = Arc::new(Bucket::default());
+        bucket.seed(&["a/old.txt", "b/old.txt"]);
+        let endpoint = serve(Arc::clone(&bucket)).await;
+
+        let output = rsync()
+            .arg(source.path())
+            .args(["gs://bucket/a", "gs://bucket/b", "--token", "secret"])
+            .args(["--endpoint", &endpoint])
+            .arg("--delete-unmatched-destination-objects")
+            .args(case.args)
+            .output()
+            .await
+            .unwrap();
+
+        let (code, stdout, stderr) = text(&output);
+        assert_eq!(code, Some(0), "{}: {stderr}", case.name);
+        for expected in case.stdout {
+            assert!(stdout.contains(expected), "{}: {stdout}", case.name);
+        }
+        assert_eq!(bucket.keys(), case.remaining, "{}", case.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn counts_unmatched_objects_once_when_ranges_overlap() {
     let source = tempfile::tempdir().unwrap();
     // Enough files for two ranges, which this bucket answers alike.
@@ -495,6 +552,20 @@ async fn rejects_invalid_arguments_before_uploading() {
             ],
             code: 1,
             stderr: "source must be a local directory",
+        },
+        Case {
+            name: "overlapping destinations",
+            args: &[
+                "rsync",
+                "-r",
+                "dir",
+                "gs://bucket/fred",
+                "gs://bucket/fred/static",
+                "--token",
+                "secret",
+            ],
+            code: 1,
+            stderr: "destinations gs://bucket/fred and gs://bucket/fred/static overlap",
         },
         Case {
             name: "copy between buckets",
