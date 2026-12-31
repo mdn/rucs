@@ -167,32 +167,43 @@ async fn cp_names_objects_after_the_destination_or_the_files() {
     struct Case {
         name: &'static str,
         sources: &'static [&'static str],
-        destination: &'static str,
+        destinations: &'static [&'static str],
         expected: &'static [&'static str],
     }
     let cases = [
         Case {
             name: "object name",
             sources: &["robots.txt"],
-            destination: "gs://bucket/deployments/1/crawlers.txt",
+            destinations: &["gs://bucket/deployments/1/crawlers.txt"],
             expected: &["deployments/1/crawlers.txt"],
         },
         Case {
             name: "object name at the bucket root",
             sources: &["robots.txt"],
-            destination: "gs://bucket/crawlers.txt",
+            destinations: &["gs://bucket/crawlers.txt"],
             expected: &["crawlers.txt"],
         },
         Case {
             name: "prefix",
             sources: &["robots.txt", "docs/index.html"],
-            destination: "gs://bucket/deployments/1/",
+            destinations: &["gs://bucket/deployments/1/"],
             expected: &["deployments/1/index.html", "deployments/1/robots.txt"],
+        },
+        Case {
+            name: "several destinations",
+            sources: &["robots.txt", "docs/index.html"],
+            destinations: &["gs://bucket/a/", "gs://bucket/b/"],
+            expected: &[
+                "a/index.html",
+                "a/robots.txt",
+                "b/index.html",
+                "b/robots.txt",
+            ],
         },
         Case {
             name: "bucket",
             sources: &["robots.txt"],
-            destination: "gs://bucket",
+            destinations: &["gs://bucket"],
             expected: &["robots.txt"],
         },
     ];
@@ -205,7 +216,8 @@ async fn cp_names_objects_after_the_destination_or_the_files() {
         let output = rucs()
             .arg("cp")
             .args(case.sources.iter().map(|file| source.path().join(file)))
-            .args([case.destination, "--token", "secret"])
+            .args(case.destinations)
+            .args(["--token", "secret"])
             .args(["--endpoint", &endpoint])
             .output()
             .await
